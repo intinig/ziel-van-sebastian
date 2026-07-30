@@ -37,6 +37,7 @@ public final class SpeechCoordinator {
     private var ready: [Int: SpokenAudio] = [:]   // fetched, not yet played
     private var playing: Int?
     private var playingStartedAt: TimeInterval?   // when the current clip began (watchdog)
+    private var playingClipSeconds: TimeInterval = 0 // duration of the current clip alone
     private var playingDeadline: TimeInterval = 0 // audio length + grace, relative to start
     private var previousRequestIDs: [String] = [] // best-effort continuity stitching
     private var generation = 0                    // cancelAll() invalidates callbacks
@@ -78,6 +79,7 @@ public final class SpeechCoordinator {
         ready.removeAll()
         playing = nil
         playingStartedAt = nil
+        playingClipSeconds = 0
         consecutiveFailures = 0
         circuitOpen = false
         synth.stopPlayback()
@@ -93,6 +95,7 @@ public final class SpeechCoordinator {
         synth.stopPlayback()
         playing = nil
         playingStartedAt = nil
+        playingClipSeconds = 0
         director.speechFinished(id: id, now: now())
         playNextIfReady()
     }
@@ -151,9 +154,7 @@ public final class SpeechCoordinator {
     private func bufferedAudioSeconds() -> TimeInterval {
         var total = ready.values.reduce(0.0) { $0 + Self.clipSeconds($1) }
         if playing != nil, let startedAt = playingStartedAt {
-            // playingDeadline is the clip length plus the watchdog grace.
-            let clipLength = playingDeadline - Self.playbackWatchdogGrace
-            total += max(0, clipLength - (now() - startedAt))
+            total += max(0, playingClipSeconds - (now() - startedAt))
         }
         return total
     }
@@ -212,7 +213,8 @@ public final class SpeechCoordinator {
         ready[head] = nil
         playing = head
         playingStartedAt = now()
-        playingDeadline = Double(audio.pcm.count / 2) / audio.sampleRate + Self.playbackWatchdogGrace
+        playingClipSeconds = Self.clipSeconds(audio)
+        playingDeadline = playingClipSeconds + Self.playbackWatchdogGrace
         let gen = generation
         synth.play(audio, volume: volume,
             onStarted: { [weak self] in
@@ -225,6 +227,7 @@ public final class SpeechCoordinator {
                 guard let self, gen == self.generation, self.playing == head else { return }
                 self.playing = nil
                 self.playingStartedAt = nil
+                self.playingClipSeconds = 0
                 self.director.speechFinished(id: head, now: self.now())
                 self.playNextIfReady()
             })

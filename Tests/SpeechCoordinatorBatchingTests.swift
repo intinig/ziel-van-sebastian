@@ -123,6 +123,33 @@ final class SpeechCoordinatorBatchingTests: XCTestCase {
         XCTAssertEqual(synth.fetches[1].batch.count, 1)
     }
 
+    /// A clip whose sample rate is 0 but whose PCM is non-empty is exactly the
+    /// division-by-zero shape a wire-parsed rate (a future provider) could hand
+    /// back. If the playing clip's remaining time were ever derived by dividing
+    /// raw PCM bytes by `sampleRate` without a guard, this would become +infinity
+    /// and `bufferedAudioSeconds()` would never drop below the dispatch floor —
+    /// stranding the queue behind a "playing" clip that in reality has already
+    /// finished. `playingClipSeconds` must come from the guarded `clipSeconds`
+    /// helper, so this must resolve to 0 and let rule 3 fire normally.
+    func testZeroSampleRateClipDoesNotWedgeTheQueue() {
+        let d = makeDirector(); let synth = FakeSynth()
+        var clock: TimeInterval = 0
+        let co = SpeechCoordinator(director: d, synth: synth, volume: 1, now: { clock })
+        d.handle(.connectionUp, now: 0)
+        d.handle(.textDelta(run: "r", session: "m", text: "One. "), now: 0.1)
+        co.pump()
+        let zeroRateClip = SpokenAudio(requestID: nil,
+                                       words: [WordTiming(text: "One.", start: 0, end: 1)],
+                                       pcm: Data(count: 48_000), sampleRate: 0)
+        synth.fetches[0].completion(.success([zeroRateClip]))
+        synth.playCallbacks[0].onStarted()
+        d.handle(.textDelta(run: "r", session: "m", text: "Two. "), now: 0.2)
+        clock = 1.0
+        co.pump()
+        XCTAssertEqual(synth.fetches.count, 2,
+                       "buffered seconds must stay finite so rule 3 can still dispatch")
+    }
+
     func testBatchClipsArePairedToTheirRequestsInOrder() {
         let d = makeDirector()
         let synth = FakeSynth()
