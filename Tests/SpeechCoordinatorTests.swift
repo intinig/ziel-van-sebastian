@@ -87,22 +87,27 @@ final class SpeechCoordinatorTests: XCTestCase {
         let synth = FakeSynth()
         let co = SpeechCoordinator(director: d, synth: synth, volume: 1, now: { 5 })
         d.handle(.connectionUp, now: 0)
-        d.handle(.textDelta(run: "r", session: "m", text: "One. Two. Three. "), now: 0.1)
+        // Six sentences: solo "One." plus a batch of "Two."–"Five." fill both
+        // concurrency slots; "Six." stays queued behind the cap, so failing
+        // "One." frees a slot for a genuine third call.
+        d.handle(.textDelta(run: "r", session: "m",
+                            text: "One. Two. Three. Four. Five. Six. "), now: 0.1)
         co.pump()
         XCTAssertEqual(synth.fetches.count, 2)               // concurrency cap holds the burst
         synth.fetches[0].completion(.failure(NSError(domain: "t", code: 1)))
+        XCTAssertEqual(synth.fetches.count, 3)               // a freed slot fetches the queued "Six."
         synth.fetches[1].completion(.failure(NSError(domain: "t", code: 1)))
-        XCTAssertEqual(synth.fetches.count, 3)               // freed slots fetch the third
-        synth.fetches[2].completion(.failure(NSError(domain: "t", code: 1)))
-        d.handle(.textDelta(run: "r", session: "m", text: "Four. "), now: 0.2)
+        XCTAssertEqual(synth.fetches.count, 3)               // nothing left behind the cap to fetch
+        synth.fetches[2].completion(.failure(NSError(domain: "t", code: 1)))   // third consecutive failed call
+        d.handle(.textDelta(run: "r", session: "m", text: "Seven. "), now: 0.2)
         co.pump()
         XCTAssertEqual(synth.fetches.count, 3)               // circuit open: no new network calls
-        // "Four." was failed straight to the director → it displays via the pacer.
+        // "Seven." was failed straight to the director → it displays via the pacer.
         var words = Set<String>()
         for t in stride(from: 1.0, through: 8.0, by: 0.1) {
             if let w = d.tick(now: t).word { words.insert(w) }
         }
-        XCTAssertTrue(words.contains("Four."))
+        XCTAssertTrue(words.contains("Seven."))
     }
 
     func testCancelAllStopsPlaybackAndIgnoresStaleCompletions() {
@@ -125,12 +130,19 @@ final class SpeechCoordinatorTests: XCTestCase {
         d.handle(.connectionUp, now: 0)
         d.handle(.textDelta(run: "r", session: "m", text: "One. Two. Three. Four. Five. "), now: 0.1)
         co.pump()
-        XCTAssertEqual(synth.fetches.count, 2)               // burst capped, not 5 parallel calls
+        XCTAssertEqual(synth.fetches.count, 2)               // burst capped: solo + one batch, not 5 parallel calls
+        // More text streams in while both slots are busy — it queues rather than dispatching.
+        d.handle(.textDelta(run: "r", session: "m", text: "Six. "), now: 0.2)
+        co.pump()
+        XCTAssertEqual(synth.fetches.count, 2)               // still capped — no free slot yet
         synth.fetches[0].completion(.success([audio([WordTiming(text: "One.", start: 0, end: 0.4)])]))
-        XCTAssertEqual(synth.fetches.count, 3)               // a slot freed → next fetch starts
+        XCTAssertEqual(synth.fetches.count, 3)               // a slot freed → the queued "Six." fetches
+        d.handle(.textDelta(run: "r", session: "m", text: "Seven. "), now: 0.3)
+        co.pump()
+        XCTAssertEqual(synth.fetches.count, 3)               // still capped — both slots busy again
         synth.fetches[1].completion(.failure(NSError(domain: "t", code: 429)))
         XCTAssertEqual(synth.fetches.count, 4)               // failure also frees its slot
-        XCTAssertEqual(synth.fetches[3].batch[0].text, "Four.")   // strict request order preserved
+        XCTAssertEqual(synth.fetches[3].batch[0].text, "Seven.")   // strict request order preserved
     }
 
     func testCancelAllDropsQueuedFetches() {
@@ -176,12 +188,17 @@ final class SpeechCoordinatorTests: XCTestCase {
         // (deliberately NO onFinished — the engine never reported playback done)
 
         // Every remaining sentence fetches successfully as fetch slots free up.
+        // Each fetch is now a batch, so its completion must supply one clip per
+        // request in that batch, not one clip per fetch call.
         var i = 1
         while i < synth.fetches.count {
-            synth.fetches[i].completion(.success([audio([WordTiming(text: "w", start: 0, end: 0.4)])]))
+            let n = synth.fetches[i].batch.count
+            synth.fetches[i].completion(.success((0..<n).map { _ in
+                audio([WordTiming(text: "w", start: 0, end: 0.4)])
+            }))
             i += 1
         }
-        XCTAssertEqual(synth.fetches.count, 6, "all six sentences were fetched")
+        XCTAssertEqual(synth.fetches.count, 3, "all six sentences were fetched, across 3 batched calls")
 
         // Before the clip's deadline, the pipeline correctly keeps waiting.
         clock = 1.0

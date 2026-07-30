@@ -9,6 +9,12 @@ public final class SpeechCoordinator {
     /// far ahead buys nothing anyway — playback is serial — so stay at the floor.
     private static let maxConcurrentFetches = 2
 
+    /// Sentences coalesced into one request. Batching is what buys prosody
+    /// continuity — one request is one generation — but a bigger batch takes
+    /// longer to synthesize, and if a batch outlasts the audio playing ahead of
+    /// it, playback gaps mid-reply. Four is the starting bound on that.
+    private static let maxBatchSentences = 4
+
     /// If a clip runs past its own audio length by this margin without the synth
     /// reporting completion, assume the completion was lost — e.g. AVAudioEngine
     /// stopped mid-buffer on an audio route/config change, so `.dataPlayedBack`
@@ -98,40 +104,63 @@ public final class SpeechCoordinator {
             return
         }
         while inFlightFetches < Self.maxConcurrentFetches, !fetchQueue.isEmpty {
-            let req = fetchQueue.removeFirst()
+            // The first audio of a reply goes alone: time-to-first-audio must
+            // not regress, and the whole round trip already feels slow. Once
+            // something is playing or fetched, coalesce — one request covering
+            // several sentences is one generation, which is real continuity
+            // rather than best-effort previous_request_ids stitching.
+            let solo = playing == nil && ready.isEmpty && inFlightFetches == 0
+            let take = solo ? 1 : min(Self.maxBatchSentences, fetchQueue.count)
+            let batch = Array(fetchQueue.prefix(take))
+            fetchQueue.removeFirst(take)
             inFlightFetches += 1
             let gen = generation
-            // Fetches already in flight won't carry ids resolved after they
-            // launched — stitching is best-effort by design.
-            // Each queued sentence is still its own single-element batch here —
-            // coalescing several into one request is Task 4; this task only
-            // adapts to the batch-shaped fetch seam.
-            synth.fetch([req], previousRequestIDs: previousRequestIDs) { [weak self] result in
-                self?.fetchCompleted(id: req.id, generation: gen, result: result)
+            let ids = batch.map(\.id)
+            synth.fetch(batch, previousRequestIDs: previousRequestIDs) { [weak self] result in
+                self?.fetchCompleted(ids: ids, generation: gen, result: result)
             }
         }
     }
 
-    private func fetchCompleted(id: Int, generation gen: Int, result: Result<[SpokenAudio], Error>) {
+    private func fetchCompleted(ids: [Int], generation gen: Int,
+                                result: Result<[SpokenAudio], Error>) {
         guard gen == generation else { return }
         inFlightFetches -= 1
-        if case .success(let clips) = result, let audio = clips.first {
+        switch result {
+        case .success(let clips) where clips.count == ids.count:
             consecutiveFailures = 0
-            ready[id] = audio
-            if let rid = audio.requestID {
-                previousRequestIDs = Array((previousRequestIDs + [rid]).suffix(3))
+            for (id, audio) in zip(ids, clips) {
+                ready[id] = audio
+                if let rid = audio.requestID {
+                    previousRequestIDs = Array((previousRequestIDs + [rid]).suffix(3))
+                }
             }
-        } else {
-            consecutiveFailures += 1
-            if consecutiveFailures >= 3 && !circuitOpen {
-                circuitOpen = true
-                NSLog("speech: %d consecutive TTS failures — display-only until reconnect", consecutiveFailures)
-            }
-            awaitingPlay.removeAll { $0 == id }
-            director.speechFailed(id: id, now: now())
+        case .success(let clips):
+            // Pairing the wrong clip to a sentence would make the face say one
+            // thing and the voice another, so treat it as a failed batch.
+            NSLog("speech: batch returned %d clips for %d sentences — failing the batch",
+                  clips.count, ids.count)
+            failBatch(ids)
+        case .failure:
+            failBatch(ids)
         }
         startFetchesWithinCap()
         playNextIfReady()
+    }
+
+    /// One batch is one API call, so it counts once against the circuit breaker
+    /// even though it strands several sentences.
+    private func failBatch(_ ids: [Int]) {
+        consecutiveFailures += 1
+        if consecutiveFailures >= 3 && !circuitOpen {
+            circuitOpen = true
+            NSLog("speech: %d consecutive TTS failures — display-only until reconnect",
+                  consecutiveFailures)
+        }
+        for id in ids {
+            awaitingPlay.removeAll { $0 == id }
+            director.speechFailed(id: id, now: now())
+        }
     }
 
     private func playNextIfReady() {
