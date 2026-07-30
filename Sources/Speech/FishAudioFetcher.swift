@@ -47,12 +47,17 @@ public final class FishAudioFetcher: TTSFetching {
     /// per the SSE spec.
     static func events(in body: Data) -> [Data] {
         guard let text = String(data: body, encoding: .utf8) else { return [] }
+        // Normalize CRLF framing (valid per the SSE spec, and several server
+        // libraries' default) to LF before splitting on blank lines, or a
+        // `\r\n\r\n`-separated body finds no block boundary at all and every
+        // event silently merges into one undecodable payload.
+        let normalized = text.replacingOccurrences(of: "\r\n", with: "\n")
         var out: [Data] = []
-        for block in text.components(separatedBy: "\n\n") {
+        for block in normalized.components(separatedBy: "\n\n") {
             let payload = block
                 .split(separator: "\n", omittingEmptySubsequences: true)
                 .filter { $0.hasPrefix("data:") }
-                .map { $0.dropFirst("data:".count).trimmingCharacters(in: .whitespaces) }
+                .map { $0.dropFirst("data:".count).trimmingCharacters(in: .whitespacesAndNewlines) }
                 .joined(separator: "\n")
             if !payload.isEmpty, payload != "[DONE]" { out.append(Data(payload.utf8)) }
         }
@@ -97,14 +102,16 @@ public final class FishAudioFetcher: TTSFetching {
             if let a = ev.alignment {
                 // fish sends a cumulative snapshot per chunk: replace, never
                 // append, or every word would be duplicated.
+                // `?? 0` assumes a single chunk when chunk_seq is absent;
+                // several real chunks all missing chunk_seq would collapse
+                // onto that one key, last write winning over the rest.
                 snapshots[ev.chunkSeq ?? 0] = (a.segments, ev.chunkAudioOffsetSec ?? 0)
             }
         }
         guard !pcm.isEmpty else { throw TTSError.malformedResponse }
 
         var timings: [WordTiming] = []
-        for key in snapshots.keys.sorted() {
-            guard let snap = snapshots[key] else { continue }
+        for (_, snap) in snapshots.sorted(by: { $0.key < $1.key }) {
             for seg in snap.segments {
                 timings.append(WordTiming(text: seg.text,
                                           start: seg.start + snap.offset,

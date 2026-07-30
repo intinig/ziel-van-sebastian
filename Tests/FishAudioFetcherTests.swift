@@ -68,28 +68,29 @@ final class FishAudioFetcherTests: XCTestCase {
     private var chunkB: String { Data([0x03, 0x00, 0x04, 0x00]).base64EncodedString() }
 
     func testParseResponseConcatenatesAudioAndMapsWords() throws {
+        // One JSON object per `data:` line — fish's actual wire format — kept
+        // on a single source line so the fixture doesn't lean on the
+        // multi-line-payload-joining behavior exercised separately by
+        // `testMultiLineDataPayloadsAreJoined`.
         let body = sse([
-            """
-            {"audio_base64": "\(chunkA)", "chunk_seq": 0, "chunk_audio_offset_sec": 0.0,
-             "content": "Hi there.",
-             "alignment": {"audio_duration": 0.4,
-                           "segments": [{"text": "Hi", "start": 0.0, "end": 0.2}]}}
-            """,
-            """
-            {"audio_base64": "\(chunkB)", "chunk_seq": 0, "chunk_audio_offset_sec": 0.0,
-             "content": "Hi there.",
-             "alignment": {"audio_duration": 0.4,
-                           "segments": [{"text": "Hi", "start": 0.0, "end": 0.2},
-                                        {"text": "there", "start": 0.2, "end": 0.4}]}}
-            """,
+            #"{"audio_base64": "\#(chunkA)", "chunk_seq": 0, "chunk_audio_offset_sec": 0.0, "content": "Hi there.", "alignment": {"audio_duration": 0.4, "segments": [{"text": "Hi", "start": 0.0, "end": 0.2}]}}"#,
+            #"{"audio_base64": "\#(chunkB)", "chunk_seq": 0, "chunk_audio_offset_sec": 0.0, "content": "Hi there.", "alignment": {"audio_duration": 0.4, "segments": [{"text": "Hi", "start": 0.0, "end": 0.2}, {"text": "there", "start": 0.2, "end": 0.4}]}}"#,
         ])
         let clips = try FishAudioFetcher.parseResponse(
             body, batch: [SpeechRequest(id: 1, text: "Hi there.")])
         XCTAssertEqual(clips.count, 1)
         // Audio from both events, in arrival order.
         XCTAssertEqual(clips[0].pcm, Data([0x01, 0x00, 0x02, 0x00, 0x03, 0x00, 0x04, 0x00]))
-        // The later snapshot REPLACED the earlier one (2 segments, not 3).
+        // `reconcile` always returns exactly one timing per display token
+        // (2 here either way), so word *count* alone can't tell replace and
+        // append apart — only the times can. Replace zips 2 segments with 2
+        // tokens 1:1 (Hi ends at 0.2, there. starts at 0.2). Append would
+        // instead feed reconcile 3 timings (Hi/Hi/there) against 2 tokens,
+        // which it proportionally redistributes across the 0.4s span
+        // instead — landing both boundaries at 0.1, not 0.2.
         XCTAssertEqual(clips[0].words.count, 2)
+        XCTAssertEqual(clips[0].words[0].end, 0.2, accuracy: 0.0001)
+        XCTAssertEqual(clips[0].words[1].start, 0.2, accuracy: 0.0001)
         // Our punctuation survives: fish's segment text is stripped.
         XCTAssertEqual(clips[0].words.map(\.text), ["Hi", "there."])
         XCTAssertEqual(clips[0].sampleRate, 24_000)
@@ -153,6 +154,29 @@ final class FishAudioFetcherTests: XCTestCase {
         let clips = try FishAudioFetcher.parseResponse(
             body, batch: [SpeechRequest(id: 1, text: "Hi")])
         XCTAssertEqual(clips[0].words.map(\.text), ["Hi"])
+    }
+
+    func testCRLFFramedEventsParseTheSameAsLF() throws {
+        // CRLF (`\r\n`) event/line framing is valid SSE and the default for
+        // several server libraries; it must parse identically to LF.
+        let lfBody = sse([
+            #"{"audio_base64": "\#(chunkA)", "chunk_seq": 0, "alignment": {"audio_duration": 0.2, "segments": [{"text": "Hi", "start": 0.0, "end": 0.2}]}}"#,
+            #"{"audio_base64": "\#(chunkB)", "chunk_seq": 1, "chunk_audio_offset_sec": 0.2, "alignment": {"audio_duration": 0.2, "segments": [{"text": "there.", "start": 0.0, "end": 0.2}]}}"#,
+        ])
+        let crlfBody = Data(String(decoding: lfBody, as: UTF8.self)
+            .replacingOccurrences(of: "\n", with: "\r\n").utf8)
+        let clips = try FishAudioFetcher.parseResponse(
+            crlfBody, batch: [SpeechRequest(id: 1, text: "Hi there.")])
+        XCTAssertEqual(clips[0].words.map(\.text), ["Hi", "there."])
+    }
+
+    func testEventsFiltersDoneSentinelAndEmptyPayloads() {
+        // `data:` with nothing after it, and the `[DONE]` sentinel, must both
+        // be dropped rather than reaching the JSON decoder — pinned directly
+        // against `events(in:)` so a future refactor can't silently drop
+        // either filter.
+        let body = Data("data: [DONE]\n\ndata:\n\ndata: {\"real\":true}".utf8)
+        XCTAssertEqual(FishAudioFetcher.events(in: body), [Data(#"{"real":true}"#.utf8)])
     }
 
     func testEmptyBodyThrows() {
