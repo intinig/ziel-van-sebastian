@@ -54,29 +54,66 @@ final class ConfigTests: XCTestCase {
         XCTAssertEqual(r.idleTint, "#8a877c")                          // theme survives
     }
 
+    func testSpeechConfigDecodesNestedProviderBlocks() throws {
+        let json = """
+        {"speech": {"enabled": true, "provider": "fish", "speed": 1.1, "volume": 0.8,
+                    "elevenlabs": {"apiKey": "el-key", "voiceId": "v1"},
+                    "fish": {"apiKey": "fish-key", "referenceId": "ref1",
+                             "model": "s2.1-pro-free", "latency": "low",
+                             "temperature": 0.4}}}
+        """
+        let cfg = try JSONDecoder().decode(ZielConfig.self, from: Data(json.utf8))
+        XCTAssertEqual(cfg.speech.provider, .fish)
+        XCTAssertEqual(cfg.speech.speed, 1.1)
+        XCTAssertEqual(cfg.speech.volume, 0.8)
+        XCTAssertEqual(cfg.speech.elevenlabs.apiKey, "el-key")
+        XCTAssertEqual(cfg.speech.elevenlabs.voiceId, "v1")
+        XCTAssertEqual(cfg.speech.elevenlabs.modelId, "eleven_flash_v2_5")  // default kept
+        XCTAssertEqual(cfg.speech.fish.apiKey, "fish-key")
+        XCTAssertEqual(cfg.speech.fish.referenceId, "ref1")
+        XCTAssertEqual(cfg.speech.fish.model, "s2.1-pro-free")
+        XCTAssertEqual(cfg.speech.fish.latency, "low")
+        XCTAssertEqual(cfg.speech.fish.temperature, 0.4)
+    }
+
+    /// A typo in `provider` must not fail the whole config load — that would
+    /// take the gateway token down with it.
+    func testUnknownProviderFallsBackToDefault() throws {
+        let json = #"{"speech": {"provider": "elevenlabz"}}"#
+        let cfg = try JSONDecoder().decode(ZielConfig.self, from: Data(json.utf8))
+        XCTAssertEqual(cfg.speech.provider, SpeechConfig().provider)
+    }
+
     func testSpeechConfigDefaults() throws {
-        let cfg = try ZielConfig.decode(Data("{}".utf8))
-        XCTAssertFalse(cfg.speech.enabled)
-        XCTAssertEqual(cfg.speech.apiKey, "")
-        XCTAssertEqual(cfg.speech.voiceId, "")
-        XCTAssertEqual(cfg.speech.modelId, "eleven_flash_v2_5")
-        XCTAssertNil(cfg.speech.languageCode)
-        XCTAssertEqual(cfg.speech.speed, 1.0)
-        XCTAssertEqual(cfg.speech.volume, 1.0)
+        let cfg = SpeechConfig()
+        XCTAssertFalse(cfg.enabled)
+        XCTAssertEqual(cfg.provider, .elevenlabs)   // Task 8 flips this to .fish
+        XCTAssertEqual(cfg.speed, 1.0)
+        XCTAssertEqual(cfg.volume, 1.0)
+        XCTAssertEqual(cfg.elevenlabs.apiKey, "")
+        XCTAssertEqual(cfg.elevenlabs.voiceId, "JBFqnCBsd6RMkjVDRZzb")
+        XCTAssertEqual(cfg.elevenlabs.modelId, "eleven_flash_v2_5")
+        XCTAssertNil(cfg.elevenlabs.languageCode)
+        XCTAssertEqual(cfg.fish.apiKey, "")
+        XCTAssertEqual(cfg.fish.referenceId, "")
+        XCTAssertEqual(cfg.fish.model, "s2.1-pro")
+        XCTAssertEqual(cfg.fish.latency, "balanced")
+        XCTAssertEqual(cfg.fish.temperature, 0.6)
     }
 
     func testSpeechConfigDecodes() throws {
         let json = """
-        {"speech": {"enabled": true, "apiKey": "k", "voiceId": "v",
-                    "modelId": "eleven_multilingual_v2", "languageCode": "it",
+        {"speech": {"enabled": true,
+                    "elevenlabs": {"apiKey": "k", "voiceId": "v",
+                                   "modelId": "eleven_multilingual_v2", "languageCode": "it"},
                     "speed": 1.1, "volume": 0.8}}
         """
         let cfg = try ZielConfig.decode(Data(json.utf8))
         XCTAssertTrue(cfg.speech.enabled)
-        XCTAssertEqual(cfg.speech.apiKey, "k")
-        XCTAssertEqual(cfg.speech.voiceId, "v")
-        XCTAssertEqual(cfg.speech.modelId, "eleven_multilingual_v2")
-        XCTAssertEqual(cfg.speech.languageCode, "it")
+        XCTAssertEqual(cfg.speech.elevenlabs.apiKey, "k")
+        XCTAssertEqual(cfg.speech.elevenlabs.voiceId, "v")
+        XCTAssertEqual(cfg.speech.elevenlabs.modelId, "eleven_multilingual_v2")
+        XCTAssertEqual(cfg.speech.elevenlabs.languageCode, "it")
         XCTAssertEqual(cfg.speech.speed, 1.1)
         XCTAssertEqual(cfg.speech.volume, 0.8)
     }

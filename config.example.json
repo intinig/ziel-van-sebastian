@@ -28,11 +28,21 @@
   },
   "speech": {
     "enabled": false,
-    "apiKey": "PUT-YOUR-ELEVENLABS-API-KEY-HERE",
-    "voiceId": "JBFqnCBsd6RMkjVDRZzb",
-    "modelId": "eleven_flash_v2_5",
+    "provider": "elevenlabs",
     "speed": 1.0,
-    "volume": 1.0
+    "volume": 1.0,
+    "elevenlabs": {
+      "apiKey": "PUT-YOUR-ELEVENLABS-API-KEY-HERE",
+      "voiceId": "JBFqnCBsd6RMkjVDRZzb",
+      "modelId": "eleven_flash_v2_5"
+    },
+    "fish": {
+      "apiKey": "PUT-YOUR-FISH-AUDIO-API-KEY-HERE",
+      "referenceId": "PUT-A-FISH-VOICE-REFERENCE-ID-HERE",
+      "model": "s2.1-pro",
+      "latency": "balanced",
+      "temperature": 0.6
+    }
   },
   "waveform": {
     "enabled": true,

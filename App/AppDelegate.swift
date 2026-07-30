@@ -43,11 +43,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let epoch = CACurrentMediaTime()
         let clock: () -> TimeInterval = { CACurrentMediaTime() - epoch }
 
-        let voiceId = config.speech.voiceId
+        let voiceId = config.speech.elevenlabs.voiceId
         let urlSafeVoiceId = !voiceId.isEmpty
             && voiceId.unicodeScalars.allSatisfy { CharacterSet.urlPathAllowed.contains($0) }
             && !voiceId.contains("/")
-        if !config.speech.apiKey.isEmpty && urlSafeVoiceId {
+        if !config.speech.elevenlabs.apiKey.isEmpty && urlSafeVoiceId {
             let tts = TTSService(fetcher: ElevenLabsFetcher(config: config.speech))
             tts.outputDeviceName = config.voice.outputDevice
             self.tts = tts

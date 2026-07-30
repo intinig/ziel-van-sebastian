@@ -25,19 +25,19 @@ public final class ElevenLabsFetcher: TTSFetching {
     }
 
     static func makeRequest(text: String, previousRequestIDs: [String], config: SpeechConfig) -> URLRequest {
-        var comps = URLComponents(string: "https://api.elevenlabs.io/v1/text-to-speech/\(config.voiceId)/with-timestamps")!
+        var comps = URLComponents(string: "https://api.elevenlabs.io/v1/text-to-speech/\(config.elevenlabs.voiceId)/with-timestamps")!
         comps.queryItems = [URLQueryItem(name: "output_format", value: "pcm_24000")]
         var req = URLRequest(url: comps.url!)
         req.httpMethod = "POST"
         req.timeoutInterval = 10
-        req.setValue(config.apiKey, forHTTPHeaderField: "xi-api-key")
+        req.setValue(config.elevenlabs.apiKey, forHTTPHeaderField: "xi-api-key")
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         var body: [String: Any] = [
             "text": text,
-            "model_id": config.modelId,
+            "model_id": config.elevenlabs.modelId,
             "voice_settings": ["speed": config.speed],
         ]
-        if let lang = config.languageCode { body["language_code"] = lang }
+        if let lang = config.elevenlabs.languageCode { body["language_code"] = lang }
         if !previousRequestIDs.isEmpty { body["previous_request_ids"] = previousRequestIDs }
         req.httpBody = try! JSONSerialization.data(withJSONObject: body)
         return req

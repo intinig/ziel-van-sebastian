@@ -139,25 +139,100 @@ public struct DisplayConfig: Codable, Equatable {
     }
 }
 
-public struct SpeechConfig: Codable, Equatable {
-    public var enabled: Bool = false
+public enum SpeechProvider: String, Codable {
+    case elevenlabs
+    case fish
+}
+
+public struct ElevenLabsSpeechConfig: Codable, Equatable {
     public var apiKey: String = ""
-    public var voiceId: String = ""
+    public var voiceId: String = "JBFqnCBsd6RMkjVDRZzb"
     public var modelId: String = "eleven_flash_v2_5"
     public var languageCode: String? = nil
+
+    public init() {}
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        apiKey = try c.decodeIfPresent(String.self, forKey: .apiKey) ?? apiKey
+        voiceId = try c.decodeIfPresent(String.self, forKey: .voiceId) ?? voiceId
+        modelId = try c.decodeIfPresent(String.self, forKey: .modelId) ?? modelId
+        languageCode = try c.decodeIfPresent(String.self, forKey: .languageCode)
+    }
+}
+
+public struct FishSpeechConfig: Codable, Equatable {
+    public var apiKey: String = ""
+    public var referenceId: String = ""
+    /// s1 | s2-pro | s2.1-pro | s2.1-pro-free. Sent as an HTTP header, not a
+    /// body field. s2.1-pro-free is $0 but its requests may be used to improve
+    /// fish's models, so the default is the paid model.
+    public var model: String = "s2.1-pro"
+    /// low | normal | balanced
+    public var latency: String = "balanced"
+    /// Below fish's 0.7 default to reduce take-to-take variance between batches.
+    public var temperature: Double = 0.6
+
+    public init() {}
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        apiKey = try c.decodeIfPresent(String.self, forKey: .apiKey) ?? apiKey
+        referenceId = try c.decodeIfPresent(String.self, forKey: .referenceId) ?? referenceId
+        model = try c.decodeIfPresent(String.self, forKey: .model) ?? model
+        latency = try c.decodeIfPresent(String.self, forKey: .latency) ?? latency
+        temperature = try c.decodeIfPresent(Double.self, forKey: .temperature) ?? temperature
+    }
+}
+
+public struct SpeechConfig: Codable, Equatable {
+    public var enabled: Bool = false
+    public var provider: SpeechProvider = .elevenlabs
     public var speed: Double = 1.0
     public var volume: Double = 1.0
+    public var elevenlabs = ElevenLabsSpeechConfig()
+    public var fish = FishSpeechConfig()
+
+    enum CodingKeys: String, CodingKey {
+        case enabled, provider, speed, volume, elevenlabs, fish
+        // Pre-provider flat keys. Kept only so a stale config produces an
+        // explanatory log line instead of speech silently going quiet.
+        case apiKey, voiceId, modelId
+    }
 
     public init() {}
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? enabled
-        apiKey = try c.decodeIfPresent(String.self, forKey: .apiKey) ?? apiKey
-        voiceId = try c.decodeIfPresent(String.self, forKey: .voiceId) ?? voiceId
-        modelId = try c.decodeIfPresent(String.self, forKey: .modelId) ?? modelId
-        languageCode = try c.decodeIfPresent(String.self, forKey: .languageCode)
         speed = try c.decodeIfPresent(Double.self, forKey: .speed) ?? speed
         volume = try c.decodeIfPresent(Double.self, forKey: .volume) ?? volume
+        elevenlabs = try c.decodeIfPresent(ElevenLabsSpeechConfig.self,
+                                          forKey: .elevenlabs) ?? elevenlabs
+        fish = try c.decodeIfPresent(FishSpeechConfig.self, forKey: .fish) ?? fish
+        // Decoded as a String on purpose: a strict enum would throw on a typo
+        // and fail the entire config load, gateway token included.
+        if let raw = try c.decodeIfPresent(String.self, forKey: .provider) {
+            if let p = SpeechProvider(rawValue: raw) {
+                provider = p
+            } else {
+                NSLog("speech.provider '%@' is not recognized — using '%@'",
+                      raw, provider.rawValue)
+            }
+        }
+        if c.contains(.apiKey) || c.contains(.voiceId) || c.contains(.modelId) {
+            NSLog("speech.apiKey/voiceId/modelId are pre-provider keys and are ignored — move them under speech.elevenlabs (see config.example.json)")
+        }
+    }
+
+    // Hand-written because CodingKeys carries legacy keys (apiKey, voiceId,
+    // modelId) with no matching stored property, purely so init(from:) can
+    // detect a stale config — synthesis can't produce encode(to:) for that.
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(enabled, forKey: .enabled)
+        try c.encode(provider, forKey: .provider)
+        try c.encode(speed, forKey: .speed)
+        try c.encode(volume, forKey: .volume)
+        try c.encode(elevenlabs, forKey: .elevenlabs)
+        try c.encode(fish, forKey: .fish)
     }
 }
 

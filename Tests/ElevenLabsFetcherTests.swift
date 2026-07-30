@@ -3,9 +3,9 @@ import XCTest
 final class ElevenLabsFetcherTests: XCTestCase {
     func testMakeRequestShape() throws {
         var cfg = SpeechConfig()
-        cfg.apiKey = "key"
-        cfg.voiceId = "voice123"
-        cfg.languageCode = "it"
+        cfg.elevenlabs.apiKey = "key"
+        cfg.elevenlabs.voiceId = "voice123"
+        cfg.elevenlabs.languageCode = "it"
         cfg.speed = 1.2
         let req = ElevenLabsFetcher.makeRequest(text: "Ciao.", previousRequestIDs: ["r1", "r2"], config: cfg)
         XCTAssertEqual(req.url?.absoluteString,
@@ -24,8 +24,8 @@ final class ElevenLabsFetcherTests: XCTestCase {
 
     func testMakeRequestOmitsOptionalFields() throws {
         var cfg = SpeechConfig()
-        cfg.apiKey = "key"
-        cfg.voiceId = "v"
+        cfg.elevenlabs.apiKey = "key"
+        cfg.elevenlabs.voiceId = "v"
         let req = ElevenLabsFetcher.makeRequest(text: "Hi.", previousRequestIDs: [], config: cfg)
         let body = try XCTUnwrap(JSONSerialization.jsonObject(with: XCTUnwrap(req.httpBody)) as? [String: Any])
         XCTAssertNil(body["language_code"])
