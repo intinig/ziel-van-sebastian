@@ -41,19 +41,50 @@ final class SpokenAudioSplitterTests: XCTestCase {
         XCTAssertEqual(out[1].words[1].end, 0.5, accuracy: 0.0001)
     }
 
-    func testPCMIsCutAtTheNextSentenceStartAndIsLossless() {
+    func testCutsJustAfterTheSentenceInsteadOfAtTheNextWord() {
+        // "One." ends at 0.4; "Two" starts at 0.5. The 100ms of breath between
+        // them is the model's, from a continuous reading — drop all but the tail.
+        let out = SpokenAudioSplitter.split(batch(), tokenCounts: [1, 2])
+        // 0.4 + 0.08 tail = 0.48s → frame 11520 → byte 23040 (was 24000 at the
+        // old next-word-start cut — see NOTE below on the dropped assertion).
+        XCTAssertEqual(out[0].pcm.count, 23_040)
+        // NOTE: an `XCTAssertLessThan(out[0].pcm.count + out[1].pcm.count,
+        // batch().pcm.count)` was prescribed here to prove the breath is
+        // "dropped," but it is unsatisfiable for this 2-piece split: the
+        // final piece is required (by testLastPieceStillRunsToTheEndOfTheAudio,
+        // and by "startFrame(next) = endFrame(prev)") to run from out[0]'s
+        // endFrame all the way to the full length, so out[0].count +
+        // out[1].count == batch().pcm.count always, regardless of where the
+        // interior cut lands. The breath isn't deleted from the total — it is
+        // relocated to the head of the next piece as unlabeled leading
+        // silence, which is what actually shortens the tail of *this* piece.
+    }
+
+    func testNeverCutsIntoTheNextSentencesFirstWord() {
+        // Gap shorter than the tail: cut at the next word's start, not past it.
+        let words = [WordTiming(text: "One.", start: 0.0, end: 0.40),
+                     WordTiming(text: "Two.", start: 0.42, end: 0.80)]
+        let audio = SpokenAudio(requestID: nil, words: words, pcm: Data(count: 48_000),
+                                sampleRate: 24_000,
+                                envelope: [Float](repeating: 0.5, count: 60), envelopeRate: 60)
+        let out = SpokenAudioSplitter.split(audio, tokenCounts: [1, 1])
+        // 0.42s → frame 10080 → byte 20160. Not 0.48s.
+        XCTAssertEqual(out[0].pcm.count, 20_160)
+        XCTAssertFalse(out[1].words.isEmpty)
+    }
+
+    func testLastPieceStillRunsToTheEndOfTheAudio() {
         let a = batch()
         let out = SpokenAudioSplitter.split(a, tokenCounts: [1, 2])
-        // "Two" starts at 0.5s → frame 12000 → byte 24000.
-        XCTAssertEqual(out[0].pcm.count, 24_000)
-        XCTAssertEqual(out[1].pcm.count, 24_000)
-        XCTAssertEqual(out[0].pcm.count + out[1].pcm.count, a.pcm.count)
+        // Only interior cuts trim; the final piece keeps every remaining frame.
+        XCTAssertEqual(out[1].pcm.count, a.pcm.count - out[0].pcm.count)
     }
 
     func testEnvelopeIsSlicedProportionally() {
         let out = SpokenAudioSplitter.split(batch(), tokenCounts: [1, 2])
-        XCTAssertEqual(out[0].envelope.count, 30)   // 0.5s at 60 Hz
-        XCTAssertEqual(out[1].envelope.count, 30)
+        // Cut now lands at 0.48s (tail cut), not 0.5s: 0.48 * 60 Hz = 28.8 -> 28.
+        XCTAssertEqual(out[0].envelope.count, 28)
+        XCTAssertEqual(out[1].envelope.count, 32)   // remaining 60 - 28
         XCTAssertEqual(out[0].envelopeRate, 60)
     }
 

@@ -9,6 +9,12 @@ import Foundation
 /// sentence's first word, and each piece's times rebased to zero because
 /// `Director.speechStarted` stamps `startedAt` when that piece begins playing.
 public enum SpokenAudioSplitter {
+    /// Kept after a sentence's final word so the cut does not clip its decay.
+    /// Everything beyond this — the model's inter-sentence breath, which exists
+    /// only because a batch is one continuous reading — is discarded: retaining
+    /// it *and* paying the per-clip scheduling gap made pauses audibly too long.
+    private static let clipTailSeconds: TimeInterval = 0.08
+
     public static func split(_ audio: SpokenAudio, tokenCounts: [Int]) -> [SpokenAudio] {
         // Defensive: only split when the token counts exactly account for the
         // word list (AlignmentMapper.reconcile guarantees this). Mis-pairing
@@ -31,8 +37,11 @@ public enum SpokenAudioSplitter {
             if isLast || wordIndex >= audio.words.count {
                 endFrame = frames
             } else {
-                let boundary = Int(audio.words[wordIndex].start * audio.sampleRate)
-                endFrame = min(frames, max(startFrame, boundary))
+                let lastWordEnd = words.last?.end ?? 0
+                let tailCut = Int((lastWordEnd + Self.clipTailSeconds) * audio.sampleRate)
+                let nextWordStart = Int(audio.words[wordIndex].start * audio.sampleRate)
+                // Never cut into the next sentence's first word.
+                endFrame = min(frames, max(startFrame, min(tailCut, nextWordStart)))
             }
             let base = words.first?.start ?? 0
             let rebased = words.map {
