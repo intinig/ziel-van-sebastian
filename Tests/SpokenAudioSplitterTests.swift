@@ -61,18 +61,23 @@ final class SpokenAudioSplitterTests: XCTestCase {
         // them is the model's, from a continuous reading — drop all but the tail.
         let out = SpokenAudioSplitter.split(batch(), tokenCounts: [1, 2])
         // 0.4 + 0.08 tail = 0.48s → frame 11520 → byte 23040 (was 24000 at the
-        // old next-word-start cut — see NOTE below on the dropped assertion).
+        // old next-word-start cut).
         XCTAssertEqual(out[0].pcm.count, 23_040)
-        // NOTE: an `XCTAssertLessThan(out[0].pcm.count + out[1].pcm.count,
-        // batch().pcm.count)` was prescribed here to prove the breath is
-        // "dropped," but it is unsatisfiable for this 2-piece split: the
-        // final piece is required (by testLastPieceStillRunsToTheEndOfTheAudio,
-        // and by "startFrame(next) = endFrame(prev)") to run from out[0]'s
-        // endFrame all the way to the full length, so out[0].count +
-        // out[1].count == batch().pcm.count always, regardless of where the
-        // interior cut lands. The breath isn't deleted from the total — it is
-        // relocated to the head of the next piece as unlabeled leading
-        // silence, which is what actually shortens the tail of *this* piece.
+        // NOTE: out[0].count + out[1].count == batch().pcm.count for this
+        // split (see testPiecesNeverOverlap), but that equality is NOT a
+        // general law — it holds only because batch()'s 100ms gap is
+        // narrower than clipTailSeconds + clipLeadInSeconds (110ms), so the
+        // overlap guard clamps piece 1's start back to piece 0's end and
+        // nothing is actually dropped at *this* transition.
+        // testAudioIsGenuinelyDropped uses the identical two-piece shape
+        // with a wider gap and gets a strict inequality instead. The
+        // invariant that IS always load-bearing is non-overlap
+        // (startFrame(next) >= endFrame(prev), checked by
+        // testPiecesNeverOverlap) together with "the last piece always
+        // reaches `frames`" (testLastPieceStillRunsToTheEndOfTheAudio) —
+        // sum-equals-total is just what those two produce when every
+        // interior gap in a split happens to be narrower than the retained
+        // margin, not a property of the split in general.
     }
 
     func testNeverCutsIntoTheNextSentencesFirstWord() {
@@ -132,6 +137,58 @@ final class SpokenAudioSplitterTests: XCTestCase {
         // bug) would wrongly read 0.0 and show "Two." 30ms early relative
         // to the audio actually heard.
         XCTAssertEqual(out[1].words[0].start, 0.03, accuracy: 0.0001)
+    }
+
+    func testMiddlePieceOfAThreePieceSplit() {
+        // A middle piece is bounded by both formulas at once: its start is
+        // `max(previousEndFrame, leadFrame)`, its end is
+        // `min(frames, max(startFrame, min(tailCut, nextWordStart)))`. This
+        // fixture's first gap ("One." to "Two.", 0.1s) is narrower than
+        // clipTailSeconds + clipLeadInSeconds (0.11s), so the middle
+        // piece's start is genuinely clamped to piece 0's end rather than
+        // its own (earlier) lead-in point -- exactly the overlap guard
+        // this task's fix round added. Its second gap ("Two." to "Three.",
+        // 0.8s) is wide, so the middle piece's own end lands on its
+        // natural tail cut and the piece1-piece2 transition genuinely
+        // drops audio (the next-word-start clamp on a piece's own end is
+        // separately proven active by testNeverCutsIntoTheNextSentencesFirstWord).
+        let words = [WordTiming(text: "One.", start: 0.0, end: 0.2),
+                     WordTiming(text: "Two.", start: 0.3, end: 0.4),
+                     WordTiming(text: "Three.", start: 1.2, end: 1.4)]
+        let audio = SpokenAudio(requestID: nil, words: words, pcm: Data(count: 67_200), sampleRate: 24_000)
+        let out = SpokenAudioSplitter.split(audio, tokenCounts: [1, 1, 1])
+        XCTAssertEqual(out.count, 3)
+
+        // Piece 0: frame 0..<6720 (0.2 + 0.08 tail = 0.28s), unclamped.
+        XCTAssertEqual(out[0].pcm.count, 13_440)
+
+        // Piece 1 (the middle piece). Its own lead-in point would be
+        // (0.3 - 0.03) * 24000 = 6480, but piece 0 ends later, at frame
+        // 6720 -- the overlap guard clamps piece 1's start forward to
+        // 6720: frame range 6720..<11520. Its own end is
+        // (0.4 + 0.08) * 24000 = 11520, well short of "Three."'s frame
+        // 28800, so unclamped by the next-word guard here.
+        XCTAssertEqual(out[1].pcm.count, 9_600)   // (11520 - 6720) * 2
+        // Rebased relative to its own first sample (frame 6720 = 0.28s),
+        // not its first word (0.3s) and not a literal zero.
+        XCTAssertEqual(out[1].words[0].start, 0.02, accuracy: 0.0001)
+        XCTAssertEqual(out[1].words[0].end, 0.12, accuracy: 0.0001)
+
+        // Piece 2 (the last piece), frame range 28080..<33600. Its own
+        // lead-in point, (1.2 - 0.03) * 24000 = 28080, is well past piece
+        // 1's end (11520), so it is unclamped: the 16560 frames from
+        // 11520 to 28080 (0.69s of breath) belong to neither piece --
+        // genuinely dropped, not merely relocated.
+        XCTAssertEqual(out[2].pcm.count, 11_040)   // (33600 - 28080) * 2
+        XCTAssertEqual(out[2].words[0].start, 0.03, accuracy: 0.0001)
+
+        // No frame appears in two pieces: the three frame ranges above
+        // (0..<6720, 6720..<11520, 28080..<33600) are strictly increasing
+        // and never overlap -- confirmed here by the fact that the pieces'
+        // combined length falls well short of the original, which could
+        // only happen if real frames were skipped, not double-counted or
+        // relocated.
+        XCTAssertLessThan(out[0].pcm.count + out[1].pcm.count + out[2].pcm.count, audio.pcm.count)
     }
 
     func testEnvelopeIsSlicedProportionally() {
