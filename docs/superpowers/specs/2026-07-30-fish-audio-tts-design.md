@@ -111,6 +111,12 @@ from a lost playback completion), so it must exist exactly once.
 
 ### 2. Batching for continuity, without delaying the first sound
 
+> **SUPERSEDED 2026-07-30 by "Revision 1" at the end of this document.** The
+> queue-depth rule described below was implemented, and measurement on real
+> infrastructure proved it never fires on the voice path. Read Revision 1 for
+> the design that replaces it. The text below is kept because the reasoning
+> error it contains is instructive.
+
 `SpeechCoordinator` coalesces queued sentences into a single TTS request. One
 request covering several sentences is one generation context, which is genuine
 continuity rather than stitching.
@@ -329,8 +335,9 @@ Swift has no `protected`, so the shared state would have to widen to `internal`.
 
 ## Testing
 
-The extraction must be provably behavior-preserving: `make test` (161 tests)
-stays green, with `ElevenLabsTTSTests` changing only the type name.
+The extraction must be provably behavior-preserving: `make test` (225 tests at
+the time of writing) stays green, with `ElevenLabsTTSTests` changing only the
+type name.
 
 New unit tests, all fixture-driven against pure functions:
 
@@ -375,3 +382,99 @@ Requires the fish API key. Ordered so each step de-risks the next:
 for both providers, the fish-is-now-default upgrade note, and the drift/latency
 notes. `CLAUDE.md`'s `Sources/Speech/` architecture line needs updating, since
 `ElevenLabsTTS` no longer exists as the synthesizer.
+
+---
+
+# Revision 1 — 2026-07-30: measured findings and batching redesign
+
+Phase 1 was implemented and gated by a listening test. Two premises failed. This
+revision records what was measured and replaces §2.
+
+## What was measured
+
+A real agent turn was triggered on vm-claw
+(`openclaw agent --session-key agent:main:main`) while `scripts/probe-gateway.sh`
+captured gateway frames. The reply was 4 sentences / 224 characters.
+
+**Streamed main session — the voice path:**
+
+| metric | value |
+|---|---|
+| assistant deltas | 10 |
+| delta size (chars) | min 1, median 21, max 67 |
+| deltas containing ≥1 sentence terminator | 4 |
+| **deltas containing ≥2 sentence terminators** | **0** |
+
+`SentenceChunker` therefore emits at most one sentence per `pump()`, so
+`fetchQueue` never holds two entries when a fetch slot frees.
+
+**Channel path:** the same reply also arrived as a single `session.message`
+carrying all 224 characters and all 4 terminators. For channel sessions that is
+the delivery path, so `chunker.feed` emits four sentences in one pump and
+batching engages fully. The main session must ignore `session.message` to avoid
+double-speaking, so this does not help voice.
+
+## The error in the original design
+
+§2 claimed "the batch window is bounded by the *playback* duration of the audio
+already playing (2–4 seconds), not by how fast the LLM emits text." That is
+false. Fetches are not gated by playback at all: `maxConcurrentFetches = 2`
+lets the pipeline run arbitrarily far ahead of the speaker, so a freed slot
+dispatches immediately. The real window is bounded by **fetch latency**
+(~300–500ms), which is the same order as the sentence arrival rate — so the
+queue drains as fast as it fills and every dispatch is a batch of one.
+
+A diagnostic build logging every dispatch confirmed this: 7 sentences produced
+7 dispatches, all of size 1.
+
+Secondary lesson: all six batching unit tests passed against this inert feature,
+because each test feeds several sentences in **one** `textDelta` and then calls
+`pump()` once. That state is reachable in a test but not through the real 60fps
+loop with per-sentence deltas. The tests validated an unreachable state.
+
+## Replacement design: playback-gated accumulation
+
+Batching must not depend on how a model happens to chunk its output. The trigger
+becomes explicit: **while audio is playing, accumulate; dispatch when the buffer
+fills, or when playback is about to run dry.**
+
+This is free in latency terms. The first sentence still dispatches alone and
+immediately, and it plays for roughly two seconds — any accumulation for
+sentences 2+ that completes inside that window is imperceptible, because audio
+is already flowing.
+
+Dispatch decision, evaluated every `pump()` (~16ms):
+
+1. **Nothing audible** (`playing == nil && ready.isEmpty && inFlightFetches == 0`)
+   → dispatch exactly one sentence immediately. This protects
+   time-to-first-audio at the start of a reply and prevents a stall whenever the
+   pipeline has run dry.
+2. **Buffer full** (`fetchQueue.count >= maxBatchSentences`) → dispatch
+   `maxBatchSentences` as one request.
+3. **Playback about to run dry** (`bufferedAudioSeconds() < dispatchFloorSeconds`)
+   → dispatch everything queued, up to `maxBatchSentences`, as one request.
+4. **Otherwise** → dispatch nothing. Accumulate.
+
+`bufferedAudioSeconds()` is the unplayed tail of the current clip plus the
+duration of every fetched-but-unplayed clip. All the inputs already exist in the
+coordinator (`playingStartedAt`, the clip's own PCM length, `ready`), and the
+clock is injected, so this stays unit-testable with no new dependency.
+
+`dispatchFloorSeconds` must exceed the time to synthesize a full batch, or rule 3
+fires too late and playback gaps. A multi-sentence batch is slower than a single
+sentence, so the floor starts at **1.5s** — deliberately conservative — and is
+tuned by listening, not by guessing.
+
+Rule 1 is what makes this safe: it is impossible for the pipeline to sit on a
+queued sentence while the speaker is silent.
+
+## Consequences for the rest of the plan
+
+- Task 4's queue-depth rule is replaced. Its unit tests must drive a *moving*
+  clock and simulate playback progress, since dispatch now depends on both.
+- The listening gate must be re-run, and only against a build where the
+  diagnostic log confirms multi-sentence batches actually occur. A blind A/B on
+  a build that does not batch measures nothing — that mistake has already been
+  made once in this project.
+- The fish decision still rests on batching working, because fish has no
+  cross-request conditioning. Phase 2 stays blocked until the gate passes.
