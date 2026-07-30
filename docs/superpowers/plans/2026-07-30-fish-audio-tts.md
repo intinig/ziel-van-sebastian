@@ -15,6 +15,7 @@ Spec: `docs/superpowers/specs/2026-07-30-fish-audio-tts-design.md`
 - Swift language mode 5.10 — do not bump it.
 - `*.xcodeproj` is generated and gitignored: edit `project.yml`, never the project file. **No `project.yml` change is needed in this plan** — `Sources` and `Tests` are directory-globbed already.
 - All new logic in `Sources/Core` and `Sources/Speech` is covered by the `CoreTests` target. `make test` is the source of truth; SourceKit diagnostics in editors are stale and noisy here.
+- **Baseline: 225 tests, 0 failures** (measured on `feat/fish-audio-tts` before Task 1). Every task must leave the suite green, and the count only ever goes up.
 - Clock injection: no `Date()` in logic; time comes in via parameters.
 - TTS is optional and must never block the face — every failure path degrades to display-only pacing.
 - `SpeechSynthesizing` contract: **all callbacks must be invoked on the main thread.**
@@ -904,15 +905,52 @@ Run the `-only-testing:CoreTests/SpeechCoordinatorBatchingTests` command.
 Expected: PASS, 6 tests.
 
 Then `make test`.
-Expected: PASS. The three pre-existing coordinator tests still hold — with two sentences queued, the solo-then-batch rule still produces two fetches.
+
+`Tests/SpeechCoordinatorTests.swift` has **eight** pre-existing tests (an earlier
+draft of this plan said three — that was wrong). Five keep passing untouched.
+Three assert one-fetch-per-sentence cadence and therefore have stale arithmetic
+once batching is real:
+
+- `testCircuitOpensAfterThreeConsecutiveFailures:85` — feeds 3 sentences to get 3
+  failed calls; 3 sentences is now 2 calls, so the breaker correctly does not trip.
+- `testFetchConcurrencyIsCappedAtTwo:121` — feeds 5 sentences expecting 5
+  sequential fetches; 5 sentences is now 2 calls.
+- `testWatchdogRecoversFromLostPlaybackCompletion:162` — asserts 6 fetches for 6
+  sentences; cadence is orthogonal to what it actually verifies.
+
+Update **only** the fetch-count numbers and sentence inputs. Every behavioral
+assertion stays. Then prove the updated tests still have teeth by mutation —
+one at a time, temporarily break the invariant in `SpeechCoordinator.swift` and
+confirm the corresponding test fails, then revert the mutation:
+
+| Mutation | Test that must fail |
+|---|---|
+| `consecutiveFailures >= 3` → `>= 99` | `testCircuitOpensAfterThreeConsecutiveFailures` |
+| `maxConcurrentFetches` 2 → 99 | `testFetchConcurrencyIsCappedAtTwo` |
+| `playbackWatchdogGrace` 2.0 → 9999 | `testWatchdogRecoversFromLostPlaybackCompletion` |
+
+A mutation that does **not** make its test fail means the update turned that test
+into a rubber stamp — restore its rigor before committing. Record each
+mutation's observed result in the report.
 
 - [ ] **Step 5: Listening check against today's drift**
 
 Run: `make run`
 
-This is the Phase 1 gate. Speak several multi-sentence replies through the demo loop and compare against the pre-batching build (`git stash` or a checkout of the previous commit). Listen for:
+This is the Phase 1 gate, and it belongs to the **controller plus the human** — an
+implementer subagent cannot do it. Speak several multi-sentence replies through
+the demo loop and compare against the pre-batching build (`git stash` or a
+checkout of the previous commit). Listen for:
 - less pitch/energy jump at sentence boundaries than before
 - **no new mid-reply gaps** — if a batch fetch outlasts the audio ahead of it, lower `maxBatchSentences` to 2 and retest
+
+Also check the log for `speech: alignment mismatch` while running on
+**ElevenLabs**. Task 3 started routing ElevenLabs' character alignment through
+`AlignmentMapper.reconcile`, and if ElevenLabs' own text normalization (numbers,
+dates, currency) tokenizes differently from our sentence text, the proportional
+fallback silently replaces its real per-word timings. Frequent mismatches here
+mean word highlighting drifts within sentences on the provider that works today
+— that is a regression to fix before Phase 2, not a fish-only concern.
 
 Record what you heard in the commit message. If batching does not audibly help, stop and report before starting Phase 2 — the fish work assumes this improvement holds.
 
@@ -1810,3 +1848,237 @@ Write the measured PCM format, mismatch rate, and latency numbers into this task
 git add docs/superpowers/plans/2026-07-30-fish-audio-tts.md
 git commit -m "docs: record fish.audio live validation findings"
 ```
+
+---
+
+## Task 4b: Replace queue-depth batching with playback-gated accumulation
+
+Task 4's rule was implemented and measured inert on the voice path: real streamed
+deltas never close two sentences in one pump, so `fetchQueue` never holds two
+entries when a slot frees. See "Revision 1" in the spec for the measurements.
+This task makes batching fire deterministically.
+
+**Files:**
+- Modify: `Sources/Speech/SpeechCoordinator.swift` — add `dispatchFloorSeconds`, add `nextBatchSize()` and `bufferedAudioSeconds()`, rewrite the dispatch loop in `startFetchesWithinCap`
+- Modify: `Tests/SpeechCoordinatorBatchingTests.swift` — replace the queue-depth tests with accumulation tests
+- Modify: `Tests/SpeechCoordinatorTests.swift` — update cadence arithmetic again where needed
+
+**Interfaces:**
+- Consumes: the batch-shaped `SpeechSynthesizing.fetch`; the injected `now:` clock
+- Produces: no new public API — behavior change only
+
+- [ ] **Step 1: Write the failing tests**
+
+Add to `Tests/SpeechCoordinatorBatchingTests.swift` (keep the existing `FakeSynth`,
+`makeDirector` and `clip` helpers; add a helper for a clip of known duration):
+
+```swift
+    /// A clip whose PCM length gives it a real duration, so buffered-audio
+    /// arithmetic can be exercised. 24 kHz, 16-bit mono: 48000 bytes = 1s.
+    private func clip(_ text: String, seconds: Double, rid: String? = nil) -> SpokenAudio {
+        SpokenAudio(requestID: rid,
+                    words: [WordTiming(text: text, start: 0, end: seconds)],
+                    pcm: Data(count: Int(seconds * 24_000) * 2), sampleRate: 24_000)
+    }
+
+    func testFirstSentenceDispatchesImmediately() {
+        let d = makeDirector(); let synth = FakeSynth()
+        let co = SpeechCoordinator(director: d, synth: synth, volume: 1, now: { 0 })
+        d.handle(.connectionUp, now: 0)
+        d.handle(.textDelta(run: "r", session: "m", text: "One. Two. Three. "), now: 0.1)
+        co.pump()
+        // Nothing audible yet, so exactly one sentence goes out and the rest are held.
+        XCTAssertEqual(synth.fetches.count, 1)
+        XCTAssertEqual(synth.fetches[0].batch.count, 1)
+        XCTAssertEqual(synth.fetches[0].batch[0].text, "One.")
+    }
+
+    /// The bug this task fixes: while a fetch is in flight, more audio is coming,
+    /// so queued sentences must accumulate instead of each getting its own request.
+    func testHoldsBackWhileAFetchIsInFlight() {
+        let d = makeDirector(); let synth = FakeSynth()
+        let co = SpeechCoordinator(director: d, synth: synth, volume: 1, now: { 0 })
+        d.handle(.connectionUp, now: 0)
+        d.handle(.textDelta(run: "r", session: "m", text: "One. Two. Three. "), now: 0.1)
+        co.pump()
+        co.pump(); co.pump()
+        XCTAssertEqual(synth.fetches.count, 1, "sentences 2-3 must accumulate, not dispatch")
+    }
+
+    func testDispatchesFullBatchOnceBufferFills() {
+        let d = makeDirector(); let synth = FakeSynth()
+        var clock: TimeInterval = 0
+        let co = SpeechCoordinator(director: d, synth: synth, volume: 1, now: { clock })
+        d.handle(.connectionUp, now: 0)
+        d.handle(.textDelta(run: "r", session: "m", text: "One. "), now: 0.1)
+        co.pump()
+        // First clip is 10s long, so there is plenty of audio in hand.
+        synth.fetches[0].completion(.success([clip("One.", seconds: 10)]))
+        XCTAssertEqual(synth.played.count, 1)
+        synth.playCallbacks[0].onStarted()
+        // Four more sentences arrive: the buffer is full, so they go as ONE batch.
+        d.handle(.textDelta(run: "r", session: "m", text: "Two. Three. Four. Five. "), now: 0.2)
+        clock = 1.0
+        co.pump()
+        XCTAssertEqual(synth.fetches.count, 2)
+        XCTAssertEqual(synth.fetches[1].batch.map(\.text), ["Two.", "Three.", "Four.", "Five."])
+    }
+
+    func testDispatchesWhatIsQueuedWhenPlaybackRunsDry() {
+        let d = makeDirector(); let synth = FakeSynth()
+        var clock: TimeInterval = 0
+        let co = SpeechCoordinator(director: d, synth: synth, volume: 1, now: { clock })
+        d.handle(.connectionUp, now: 0)
+        d.handle(.textDelta(run: "r", session: "m", text: "One. "), now: 0.1)
+        co.pump()
+        synth.fetches[0].completion(.success([clip("One.", seconds: 4)]))
+        synth.playCallbacks[0].onStarted()
+        d.handle(.textDelta(run: "r", session: "m", text: "Two. Three. "), now: 0.2)
+        clock = 1.0
+        co.pump()
+        XCTAssertEqual(synth.fetches.count, 1, "3s of audio left — still accumulating")
+        // Past the floor: under 1.5s of audio remains, so send what we have.
+        clock = 3.0
+        co.pump()
+        XCTAssertEqual(synth.fetches.count, 2)
+        XCTAssertEqual(synth.fetches[1].batch.map(\.text), ["Two.", "Three."])
+    }
+
+    /// Accumulation must never leave the speaker silent with work queued.
+    func testNeverHoldsBackWhenNothingIsAudible() {
+        let d = makeDirector(); let synth = FakeSynth()
+        var clock: TimeInterval = 0
+        let co = SpeechCoordinator(director: d, synth: synth, volume: 1, now: { clock })
+        d.handle(.connectionUp, now: 0)
+        d.handle(.textDelta(run: "r", session: "m", text: "One. "), now: 0.1)
+        co.pump()
+        synth.fetches[0].completion(.success([clip("One.", seconds: 1)]))
+        synth.playCallbacks[0].onStarted()
+        synth.playCallbacks[0].onFinished()      // playback done, pipeline empty
+        d.handle(.textDelta(run: "r", session: "m", text: "Two. "), now: 0.2)
+        clock = 2.0
+        co.pump()
+        XCTAssertEqual(synth.fetches.count, 2, "must dispatch at once — nothing is playing")
+        XCTAssertEqual(synth.fetches[1].batch.count, 1)
+    }
+```
+
+Delete the two now-obsolete queue-depth tests from that file:
+`testFirstSentenceGoesAloneThenBatchesUpToCap` and
+`testBatchClipsArePairedToTheirRequestsInOrder`'s dispatch-cadence assertions —
+but **keep** the clip-pairing assertions by rewriting that test to build its
+multi-sentence batch the new way (fill the buffer first, as in
+`testDispatchesFullBatchOnceBufferFills`). The failure-path tests
+(`testFailedBatchFailsEveryIdItCovered`, `testMismatchedClipCountIsTreatedAsFailure`,
+`testOneBatchFailureCountsOnceNotPerSentence`) must keep their hardened
+assertions from Task 4's fix round; adapt only how the batch is formed.
+
+- [ ] **Step 2: Run to verify failure**
+
+Run: `xcodebuild -project ZielVanSebastian.xcodeproj -scheme ZielVanSebastian -configuration Debug -derivedDataPath build -destination 'platform=macOS' -only-testing:CoreTests/SpeechCoordinatorBatchingTests test 2>&1 | tail -20`
+
+Expected: `testHoldsBackWhileAFetchIsInFlight` fails (3 fetches, not 1) because the current rule dispatches on every free slot.
+
+- [ ] **Step 3: Implement**
+
+In `Sources/Speech/SpeechCoordinator.swift`, add next to `maxBatchSentences`:
+
+```swift
+    /// Hold sentences back only while at least this much audio is in hand. Must
+    /// exceed the time to synthesize a full batch, or the pipeline dispatches too
+    /// late and playback gaps mid-reply. Conservative on purpose; tuned by ear.
+    private static let dispatchFloorSeconds: TimeInterval = 1.5
+```
+
+Replace the `while` loop in `startFetchesWithinCap` with:
+
+```swift
+        while inFlightFetches < Self.maxConcurrentFetches, !fetchQueue.isEmpty {
+            guard let take = nextBatchSize() else { return }   // nil = accumulate
+            let batch = Array(fetchQueue.prefix(take))
+            fetchQueue.removeFirst(take)
+            inFlightFetches += 1
+            let gen = generation
+            let ids = batch.map(\.id)
+            synth.fetch(batch, previousRequestIDs: previousRequestIDs) { [weak self] result in
+                self?.fetchCompleted(ids: ids, generation: gen, result: result)
+            }
+        }
+```
+
+and add:
+
+```swift
+    /// How many queued sentences to send now, or nil to accumulate.
+    ///
+    /// One request covering several sentences is one generation, which is what
+    /// buys prosody continuity. But dispatching the instant a slot frees never
+    /// accumulates anything: real streamed deltas deliver one sentence at a
+    /// time, so the queue drains as fast as it fills (measured: 0 of 10 deltas
+    /// closed two sentences). So sentences are deliberately held back — but only
+    /// while there is audio in hand to cover the wait.
+    private func nextBatchSize() -> Int? {
+        // Nothing audible: dispatch one immediately. Protects time-to-first-audio
+        // at the start of a reply, and guarantees we can never sit on a queued
+        // sentence while the speaker is silent.
+        if playing == nil, ready.isEmpty, inFlightFetches == 0 { return 1 }
+        // Buffer full — nothing is gained by waiting longer.
+        if fetchQueue.count >= Self.maxBatchSentences { return Self.maxBatchSentences }
+        // Running dry with nothing on the way: send what we have before it gaps.
+        // The in-flight guard matters — at the start of a reply no audio is
+        // playing yet, so buffered time is 0 while a fetch is still inbound;
+        // without this guard that would dispatch immediately and never batch.
+        if inFlightFetches == 0, bufferedAudioSeconds() < Self.dispatchFloorSeconds {
+            return min(Self.maxBatchSentences, fetchQueue.count)
+        }
+        return nil
+    }
+
+    /// Audio still available to play: the unplayed tail of the current clip plus
+    /// every fetched-but-unplayed clip.
+    private func bufferedAudioSeconds() -> TimeInterval {
+        var total = ready.values.reduce(0.0) { $0 + Self.clipSeconds($1) }
+        if playing != nil, let startedAt = playingStartedAt {
+            // playingDeadline is the clip length plus the watchdog grace.
+            let clipLength = playingDeadline - Self.playbackWatchdogGrace
+            total += max(0, clipLength - (now() - startedAt))
+        }
+        return total
+    }
+
+    private static func clipSeconds(_ audio: SpokenAudio) -> TimeInterval {
+        guard audio.sampleRate > 0 else { return 0 }
+        return Double(audio.pcm.count / 2) / audio.sampleRate
+    }
+```
+
+- [ ] **Step 4: Run the new tests, then the full suite**
+
+Run the `-only-testing:CoreTests/SpeechCoordinatorBatchingTests` command, then `make test`.
+Expected: all pass. Fix any cadence arithmetic in `Tests/SpeechCoordinatorTests.swift` the same way as Task 4 — numbers and inputs only, never by weakening an assertion.
+
+- [ ] **Step 5: Prove the tests have teeth by mutation**
+
+Same discipline as Task 4's fix round. One at a time: apply, confirm the named test FAILS, revert.
+
+| Mutation to `SpeechCoordinator.swift` | Test that must fail |
+|---|---|
+| `nextBatchSize`: make rule 1 `return nil` instead of `return 1` | `testNeverHoldsBackWhenNothingIsAudible` |
+| `fetchQueue.count >= Self.maxBatchSentences` → `>= 99` | `testDispatchesFullBatchOnceBufferFills` |
+| `dispatchFloorSeconds` 1.5 → 0 | `testDispatchesWhatIsQueuedWhenPlaybackRunsDry` |
+| drop the `inFlightFetches == 0` guard from rule 3 | `testHoldsBackWhileAFetchIsInFlight` |
+| `consecutiveFailures >= 3` → `>= 99` | `testCircuitOpensAfterThreeConsecutiveFailures` |
+| in `failBatch`, fail only `ids.first` | `testFailedBatchFailsEveryIdItCovered` |
+
+Confirm `git diff Sources/Speech/SpeechCoordinator.swift` shows no mutation residue before committing.
+
+- [ ] **Step 6: Commit**
+
+```bash
+git add Sources/Speech/SpeechCoordinator.swift Tests/SpeechCoordinatorBatchingTests.swift Tests/SpeechCoordinatorTests.swift
+git commit -m "fix(speech): playback-gated accumulation so batching actually fires"
+```
+
+- [ ] **Step 7: Controller verifies batching engages, then re-runs the blind gate**
+
+Not the implementer's step. The controller rebuilds the diagnostic variant (batching + the per-dispatch `NSLog`) with the long demo script and confirms the log shows **at least one batch of 2 or more**. A blind A/B against a build that does not batch measures nothing — that mistake has already been made once here. Only then does the listening gate re-run.
