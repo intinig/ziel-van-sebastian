@@ -2,14 +2,15 @@ import XCTest
 
 final class SpeechCoordinatorTests: XCTestCase {
     private final class FakeSynth: SpeechSynthesizing {
-        var fetches: [(req: SpeechRequest, prev: [String], completion: (Result<SpokenAudio, Error>) -> Void)] = []
+        var fetches: [(batch: [SpeechRequest], prev: [String],
+                       completion: (Result<[SpokenAudio], Error>) -> Void)] = []
         var played: [SpokenAudio] = []
         var playCallbacks: [(onStarted: () -> Void, onFinished: () -> Void)] = []
         var stopped = 0
 
-        func fetch(_ request: SpeechRequest, previousRequestIDs: [String],
-                   completion: @escaping (Result<SpokenAudio, Error>) -> Void) {
-            fetches.append((request, previousRequestIDs, completion))
+        func fetch(_ batch: [SpeechRequest], previousRequestIDs: [String],
+                   completion: @escaping (Result<[SpokenAudio], Error>) -> Void) {
+            fetches.append((batch, previousRequestIDs, completion))
         }
         func play(_ audio: SpokenAudio, volume: Double,
                   onStarted: @escaping () -> Void, onFinished: @escaping () -> Void) {
@@ -39,9 +40,9 @@ final class SpeechCoordinatorTests: XCTestCase {
         d.handle(.textDelta(run: "r", session: "m", text: "One. Two. "), now: 0.1)
         co.pump()
         XCTAssertEqual(synth.fetches.count, 2)
-        synth.fetches[1].completion(.success(audio([WordTiming(text: "Two.", start: 0, end: 0.4)])))
+        synth.fetches[1].completion(.success([audio([WordTiming(text: "Two.", start: 0, end: 0.4)])]))
         XCTAssertTrue(synth.played.isEmpty)                  // head not ready yet
-        synth.fetches[0].completion(.success(audio([WordTiming(text: "One.", start: 0, end: 0.4)])))
+        synth.fetches[0].completion(.success([audio([WordTiming(text: "One.", start: 0, end: 0.4)])]))
         XCTAssertEqual(synth.played.count, 1)
         XCTAssertEqual(synth.played[0].words.first?.text, "One.")
         synth.playCallbacks[0].onStarted()
@@ -58,7 +59,7 @@ final class SpeechCoordinatorTests: XCTestCase {
         d.handle(.textDelta(run: "r", session: "m", text: "One. Two. "), now: 0.1)
         co.pump()
         synth.fetches[0].completion(.failure(NSError(domain: "t", code: 1)))
-        synth.fetches[1].completion(.success(audio([WordTiming(text: "Two.", start: 0, end: 0.4)])))
+        synth.fetches[1].completion(.success([audio([WordTiming(text: "Two.", start: 0, end: 0.4)])]))
         XCTAssertEqual(synth.played.count, 1)
         XCTAssertEqual(synth.played[0].words.first?.text, "Two.")
         // Director shows sentence one as paced fallback before the timeline:
@@ -75,7 +76,7 @@ final class SpeechCoordinatorTests: XCTestCase {
         d.handle(.textDelta(run: "r", session: "m", text: "Hello. "), now: 0.1)
         co.pump()
         XCTAssertEqual(synth.fetches.count, 1)
-        synth.fetches[0].completion(.success(audio([WordTiming(text: "Hello.", start: 0, end: 0.1)], rid: "x1")))
+        synth.fetches[0].completion(.success([audio([WordTiming(text: "Hello.", start: 0, end: 0.1)], rid: "x1")]))
         d.handle(.textDelta(run: "r", session: "m", text: "World. "), now: 0.2)
         co.pump()
         XCTAssertEqual(synth.fetches[1].prev, ["x1"])
@@ -113,7 +114,7 @@ final class SpeechCoordinatorTests: XCTestCase {
         co.pump()
         co.cancelAll()
         XCTAssertEqual(synth.stopped, 1)
-        synth.fetches[0].completion(.success(audio([WordTiming(text: "One.", start: 0, end: 0.4)])))
+        synth.fetches[0].completion(.success([audio([WordTiming(text: "One.", start: 0, end: 0.4)])]))
         XCTAssertTrue(synth.played.isEmpty)                  // stale generation dropped
     }
 
@@ -125,11 +126,11 @@ final class SpeechCoordinatorTests: XCTestCase {
         d.handle(.textDelta(run: "r", session: "m", text: "One. Two. Three. Four. Five. "), now: 0.1)
         co.pump()
         XCTAssertEqual(synth.fetches.count, 2)               // burst capped, not 5 parallel calls
-        synth.fetches[0].completion(.success(audio([WordTiming(text: "One.", start: 0, end: 0.4)])))
+        synth.fetches[0].completion(.success([audio([WordTiming(text: "One.", start: 0, end: 0.4)])]))
         XCTAssertEqual(synth.fetches.count, 3)               // a slot freed → next fetch starts
         synth.fetches[1].completion(.failure(NSError(domain: "t", code: 429)))
         XCTAssertEqual(synth.fetches.count, 4)               // failure also frees its slot
-        XCTAssertEqual(synth.fetches[3].req.text, "Four.")   // strict request order preserved
+        XCTAssertEqual(synth.fetches[3].batch[0].text, "Four.")   // strict request order preserved
     }
 
     func testCancelAllDropsQueuedFetches() {
@@ -141,7 +142,7 @@ final class SpeechCoordinatorTests: XCTestCase {
         co.pump()
         XCTAssertEqual(synth.fetches.count, 2)
         co.cancelAll()
-        synth.fetches[0].completion(.success(audio([WordTiming(text: "One.", start: 0, end: 0.4)])))
+        synth.fetches[0].completion(.success([audio([WordTiming(text: "One.", start: 0, end: 0.4)])]))
         XCTAssertEqual(synth.fetches.count, 2)               // queued fetches discarded, none started
     }
 
@@ -169,7 +170,7 @@ final class SpeechCoordinatorTests: XCTestCase {
         co.pump()
 
         // First sentence plays and starts — but its completion is lost.
-        synth.fetches[0].completion(.success(audio([WordTiming(text: "One.", start: 0, end: 0.4)])))
+        synth.fetches[0].completion(.success([audio([WordTiming(text: "One.", start: 0, end: 0.4)])]))
         XCTAssertEqual(synth.played.count, 1)
         synth.playCallbacks[0].onStarted()
         // (deliberately NO onFinished — the engine never reported playback done)
@@ -177,7 +178,7 @@ final class SpeechCoordinatorTests: XCTestCase {
         // Every remaining sentence fetches successfully as fetch slots free up.
         var i = 1
         while i < synth.fetches.count {
-            synth.fetches[i].completion(.success(audio([WordTiming(text: "w", start: 0, end: 0.4)])))
+            synth.fetches[i].completion(.success([audio([WordTiming(text: "w", start: 0, end: 0.4)])]))
             i += 1
         }
         XCTAssertEqual(synth.fetches.count, 6, "all six sentences were fetched")

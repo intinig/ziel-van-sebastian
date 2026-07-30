@@ -103,23 +103,25 @@ public final class SpeechCoordinator {
             let gen = generation
             // Fetches already in flight won't carry ids resolved after they
             // launched — stitching is best-effort by design.
-            synth.fetch(req, previousRequestIDs: previousRequestIDs) { [weak self] result in
+            // Each queued sentence is still its own single-element batch here —
+            // coalescing several into one request is Task 4; this task only
+            // adapts to the batch-shaped fetch seam.
+            synth.fetch([req], previousRequestIDs: previousRequestIDs) { [weak self] result in
                 self?.fetchCompleted(id: req.id, generation: gen, result: result)
             }
         }
     }
 
-    private func fetchCompleted(id: Int, generation gen: Int, result: Result<SpokenAudio, Error>) {
+    private func fetchCompleted(id: Int, generation gen: Int, result: Result<[SpokenAudio], Error>) {
         guard gen == generation else { return }
         inFlightFetches -= 1
-        switch result {
-        case .success(let audio):
+        if case .success(let clips) = result, let audio = clips.first {
             consecutiveFailures = 0
             ready[id] = audio
             if let rid = audio.requestID {
                 previousRequestIDs = Array((previousRequestIDs + [rid]).suffix(3))
             }
-        case .failure:
+        } else {
             consecutiveFailures += 1
             if consecutiveFailures >= 3 && !circuitOpen {
                 circuitOpen = true

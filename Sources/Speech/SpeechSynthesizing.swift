@@ -24,8 +24,10 @@ public struct SpokenAudio {
 /// Seam between the coordinator and the real TTS/audio stack.
 /// Contract: ALL callbacks must be invoked on the main thread.
 public protocol SpeechSynthesizing: AnyObject {
-    func fetch(_ request: SpeechRequest, previousRequestIDs: [String],
-               completion: @escaping (Result<SpokenAudio, Error>) -> Void)
+    /// Synthesizes one or more sentences as a single generation. Returns exactly
+    /// one clip per request, in order — batching is invisible to the Director.
+    func fetch(_ batch: [SpeechRequest], previousRequestIDs: [String],
+               completion: @escaping (Result<[SpokenAudio], Error>) -> Void)
     /// Only one playback at a time; `onFinished` fires when audio is done.
     func play(_ audio: SpokenAudio, volume: Double,
               onStarted: @escaping () -> Void, onFinished: @escaping () -> Void)

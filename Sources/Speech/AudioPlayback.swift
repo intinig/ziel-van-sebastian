@@ -2,14 +2,12 @@ import AVFoundation
 import CoreAudio
 import Foundation
 
-/// Real synthesizer: ElevenLabs with-timestamps over URLSession, playback via
-/// AVAudioEngine. Kept thin — request building and response parsing are static
-/// and unit-tested; the network/audio glue is verified manually (`make run`).
-public final class ElevenLabsTTS: SpeechSynthesizing {
-    private static let sampleRate = 24_000.0
-
-    private let config: SpeechConfig
-    private let session: URLSession
+/// Provider-agnostic playback: schedules 16-bit LE mono PCM on an AVAudioEngine
+/// graph and pins output to a named device when asked. Shared by every TTS
+/// provider — this is the fragile part of the speech stack (a lost playback
+/// completion once grew the backlog until the process was OOM-killed), so it
+/// exists exactly once.
+public final class AudioPlayback {
     private let engine = AVAudioEngine()
     private let player = AVAudioPlayerNode()
     private var engineReady = false
@@ -25,9 +23,7 @@ public final class ElevenLabsTTS: SpeechSynthesizing {
     /// and speaker share one unit for hardware AEC. Set live from voice.outputDevice.
     public var outputDeviceName: String = ""
 
-    public init(config: SpeechConfig, session: URLSession = .shared) {
-        self.config = config
-        self.session = session
+    public init() {
         // The engine stops itself when the audio route/hardware changes (dock or
         // display sleep, output device swap). If we don't rebuild the graph the
         // next play() restarts a torn-down engine and the in-flight buffer's
@@ -53,81 +49,6 @@ public final class ElevenLabsTTS: SpeechSynthesizing {
 
     deinit {
         if let configObserver { NotificationCenter.default.removeObserver(configObserver) }
-    }
-
-    enum TTSError: Error {
-        case httpStatus(Int)
-        case malformedResponse
-    }
-
-    private struct ResponseBody: Decodable {
-        let audioBase64: String
-        let alignment: ElevenLabsAlignment?
-        enum CodingKeys: String, CodingKey {
-            case audioBase64 = "audio_base64"
-            case alignment
-        }
-    }
-
-    static func makeRequest(text: String, previousRequestIDs: [String], config: SpeechConfig) -> URLRequest {
-        var comps = URLComponents(string: "https://api.elevenlabs.io/v1/text-to-speech/\(config.voiceId)/with-timestamps")!
-        comps.queryItems = [URLQueryItem(name: "output_format", value: "pcm_24000")]
-        var req = URLRequest(url: comps.url!)
-        req.httpMethod = "POST"
-        req.timeoutInterval = 10
-        req.setValue(config.apiKey, forHTTPHeaderField: "xi-api-key")
-        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        var body: [String: Any] = [
-            "text": text,
-            "model_id": config.modelId,
-            "voice_settings": ["speed": config.speed],
-        ]
-        if let lang = config.languageCode { body["language_code"] = lang }
-        if !previousRequestIDs.isEmpty { body["previous_request_ids"] = previousRequestIDs }
-        req.httpBody = try! JSONSerialization.data(withJSONObject: body)
-        return req
-    }
-
-    static func parseResponse(_ data: Data, requestID: String?) throws -> SpokenAudio {
-        guard let body = try? JSONDecoder().decode(ResponseBody.self, from: data),
-              let pcm = Data(base64Encoded: body.audioBase64), !pcm.isEmpty,
-              let alignment = body.alignment
-        else { throw TTSError.malformedResponse }
-        let words = AlignmentMapper.words(from: alignment)
-        guard !words.isEmpty else { throw TTSError.malformedResponse }
-        let envelope = AmplitudeEnvelope.from(pcm: pcm, sampleRate: sampleRate, rate: 60)
-        return SpokenAudio(requestID: requestID, words: words, pcm: pcm, sampleRate: sampleRate,
-                           envelope: envelope, envelopeRate: 60)
-    }
-
-    public func fetch(_ request: SpeechRequest, previousRequestIDs: [String],
-                      completion: @escaping (Result<SpokenAudio, Error>) -> Void) {
-        let urlReq = Self.makeRequest(text: request.text, previousRequestIDs: previousRequestIDs, config: config)
-        let task = session.dataTask(with: urlReq) { data, response, error in
-            func finish(_ r: Result<SpokenAudio, Error>) {
-                DispatchQueue.main.async { completion(r) }
-            }
-            if let error {
-                finish(.failure(error))
-                return
-            }
-            guard let http = response as? HTTPURLResponse else {
-                finish(.failure(TTSError.malformedResponse))
-                return
-            }
-            guard (200..<300).contains(http.statusCode) else {
-                NSLog("speech: TTS request failed with HTTP %d", http.statusCode)
-                finish(.failure(TTSError.httpStatus(http.statusCode)))
-                return
-            }
-            do {
-                let requestID = http.value(forHTTPHeaderField: "request-id")
-                finish(.success(try Self.parseResponse(data ?? Data(), requestID: requestID)))
-            } catch {
-                finish(.failure(error))
-            }
-        }
-        task.resume()
     }
 
     public func play(_ audio: SpokenAudio, volume: Double,

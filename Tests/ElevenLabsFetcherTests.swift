@@ -1,13 +1,13 @@
 import XCTest
 
-final class ElevenLabsTTSTests: XCTestCase {
+final class ElevenLabsFetcherTests: XCTestCase {
     func testMakeRequestShape() throws {
         var cfg = SpeechConfig()
         cfg.apiKey = "key"
         cfg.voiceId = "voice123"
         cfg.languageCode = "it"
         cfg.speed = 1.2
-        let req = ElevenLabsTTS.makeRequest(text: "Ciao.", previousRequestIDs: ["r1", "r2"], config: cfg)
+        let req = ElevenLabsFetcher.makeRequest(text: "Ciao.", previousRequestIDs: ["r1", "r2"], config: cfg)
         XCTAssertEqual(req.url?.absoluteString,
             "https://api.elevenlabs.io/v1/text-to-speech/voice123/with-timestamps?output_format=pcm_24000")
         XCTAssertEqual(req.httpMethod, "POST")
@@ -26,7 +26,7 @@ final class ElevenLabsTTSTests: XCTestCase {
         var cfg = SpeechConfig()
         cfg.apiKey = "key"
         cfg.voiceId = "v"
-        let req = ElevenLabsTTS.makeRequest(text: "Hi.", previousRequestIDs: [], config: cfg)
+        let req = ElevenLabsFetcher.makeRequest(text: "Hi.", previousRequestIDs: [], config: cfg)
         let body = try XCTUnwrap(JSONSerialization.jsonObject(with: XCTUnwrap(req.httpBody)) as? [String: Any])
         XCTAssertNil(body["language_code"])
         XCTAssertNil(body["previous_request_ids"])
@@ -40,8 +40,11 @@ final class ElevenLabsTTSTests: XCTestCase {
                        "character_start_times_seconds": [0.0, 0.1],
                        "character_end_times_seconds": [0.1, 0.2]}}
         """
-        let audio = try ElevenLabsTTS.parseResponse(Data(json.utf8), requestID: "rid")
-        XCTAssertFalse(audio.envelope.isEmpty)   // envelope computed from the PCM
+        let clips = try ElevenLabsFetcher.parseResponse(
+            Data(json.utf8), requestID: "rid", batch: [SpeechRequest(id: 1, text: "Hi")])
+        XCTAssertEqual(clips.count, 1)
+        let audio = clips[0]
+        XCTAssertFalse(audio.envelope.isEmpty)
         XCTAssertEqual(audio.envelopeRate, 60)
         XCTAssertEqual(audio.requestID, "rid")
         XCTAssertEqual(audio.pcm, pcm)
@@ -51,6 +54,7 @@ final class ElevenLabsTTSTests: XCTestCase {
 
     func testParseResponseRejectsMissingAlignment() {
         let json = #"{"audio_base64": "AAA="}"#
-        XCTAssertThrowsError(try ElevenLabsTTS.parseResponse(Data(json.utf8), requestID: nil as String?))
+        XCTAssertThrowsError(try ElevenLabsFetcher.parseResponse(
+            Data(json.utf8), requestID: nil, batch: [SpeechRequest(id: 1, text: "Hi")]))
     }
 }

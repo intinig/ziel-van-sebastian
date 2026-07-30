@@ -13,7 +13,7 @@ final class AudioOutputDeviceTests: XCTestCase {
     // appliance hardware, never a headless CI runner) has a default output
     // device — even just the internal speakers — so this cannot flake here.
     // It only proves the CoreAudio query wiring works, not real playback;
-    // the actual AudioUnitSetProperty reset in ElevenLabsTTS.play() is at the
+    // the actual AudioUnitSetProperty reset in AudioPlayback.play() is at the
     // same no-seam boundary as the device pin and is verified manually.
     func testSystemDefaultOutputReturnsADevice() {
         XCTAssertNotNil(AudioOutputDevice.systemDefaultOutput())

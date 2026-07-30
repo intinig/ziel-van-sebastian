@@ -18,7 +18,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var voiceClient: VoiceGatewayClient?
     private var voiceCoordinator: VoiceCoordinator?
     private var voiceTick: Timer?
-    private var tts: ElevenLabsTTS?
+    private var tts: TTSService?
 
     init(options: RunOptions) {
         self.options = options
@@ -48,7 +48,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             && voiceId.unicodeScalars.allSatisfy { CharacterSet.urlPathAllowed.contains($0) }
             && !voiceId.contains("/")
         if !config.speech.apiKey.isEmpty && urlSafeVoiceId {
-            let tts = ElevenLabsTTS(config: config.speech)
+            let tts = TTSService(fetcher: ElevenLabsFetcher(config: config.speech))
             tts.outputDeviceName = config.voice.outputDevice
             self.tts = tts
             speech = SpeechCoordinator(director: director, synth: tts,
