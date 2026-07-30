@@ -34,34 +34,115 @@ final class SpeechCoordinatorBatchingTests: XCTestCase {
                     pcm: Data(count: 4), sampleRate: 24_000)
     }
 
-    /// Six sentences arrive at once. The first must go alone so
-    /// time-to-first-audio does not regress; the rest coalesce up to the cap.
-    func testFirstSentenceGoesAloneThenBatchesUpToCap() {
-        let d = makeDirector()
-        let synth = FakeSynth()
-        let co = SpeechCoordinator(director: d, synth: synth, volume: 1, now: { 5 })
+    /// A clip whose PCM length gives it a real duration, so buffered-audio
+    /// arithmetic can be exercised. 24 kHz, 16-bit mono: 48000 bytes = 1s.
+    private func clip(_ text: String, seconds: Double, rid: String? = nil) -> SpokenAudio {
+        SpokenAudio(requestID: rid,
+                    words: [WordTiming(text: text, start: 0, end: seconds)],
+                    pcm: Data(count: Int(seconds * 24_000) * 2), sampleRate: 24_000)
+    }
+
+    func testFirstSentenceDispatchesImmediately() {
+        let d = makeDirector(); let synth = FakeSynth()
+        let co = SpeechCoordinator(director: d, synth: synth, volume: 1, now: { 0 })
         d.handle(.connectionUp, now: 0)
-        d.handle(.textDelta(run: "r", session: "m",
-                            text: "One. Two. Three. Four. Five. Six. "), now: 0.1)
+        d.handle(.textDelta(run: "r", session: "m", text: "One. Two. Three. "), now: 0.1)
         co.pump()
-        XCTAssertEqual(synth.fetches.count, 2)          // concurrency cap is 2
+        // Nothing audible yet, so exactly one sentence goes out and the rest are held.
+        XCTAssertEqual(synth.fetches.count, 1)
         XCTAssertEqual(synth.fetches[0].batch.count, 1)
         XCTAssertEqual(synth.fetches[0].batch[0].text, "One.")
-        XCTAssertEqual(synth.fetches[1].batch.count, 4) // maxBatchSentences
+    }
+
+    /// The bug this task fixes: while a fetch is in flight, more audio is coming,
+    /// so queued sentences must accumulate instead of each getting its own request.
+    func testHoldsBackWhileAFetchIsInFlight() {
+        let d = makeDirector(); let synth = FakeSynth()
+        let co = SpeechCoordinator(director: d, synth: synth, volume: 1, now: { 0 })
+        d.handle(.connectionUp, now: 0)
+        d.handle(.textDelta(run: "r", session: "m", text: "One. Two. Three. "), now: 0.1)
+        co.pump()
+        co.pump(); co.pump()
+        XCTAssertEqual(synth.fetches.count, 1, "sentences 2-3 must accumulate, not dispatch")
+    }
+
+    func testDispatchesFullBatchOnceBufferFills() {
+        let d = makeDirector(); let synth = FakeSynth()
+        var clock: TimeInterval = 0
+        let co = SpeechCoordinator(director: d, synth: synth, volume: 1, now: { clock })
+        d.handle(.connectionUp, now: 0)
+        d.handle(.textDelta(run: "r", session: "m", text: "One. "), now: 0.1)
+        co.pump()
+        // First clip is 10s long, so there is plenty of audio in hand.
+        synth.fetches[0].completion(.success([clip("One.", seconds: 10)]))
+        XCTAssertEqual(synth.played.count, 1)
+        synth.playCallbacks[0].onStarted()
+        // Four more sentences arrive: the buffer is full, so they go as ONE batch.
+        d.handle(.textDelta(run: "r", session: "m", text: "Two. Three. Four. Five. "), now: 0.2)
+        clock = 1.0
+        co.pump()
+        XCTAssertEqual(synth.fetches.count, 2)
         XCTAssertEqual(synth.fetches[1].batch.map(\.text), ["Two.", "Three.", "Four.", "Five."])
+    }
+
+    func testDispatchesWhatIsQueuedWhenPlaybackRunsDry() {
+        let d = makeDirector(); let synth = FakeSynth()
+        var clock: TimeInterval = 0
+        let co = SpeechCoordinator(director: d, synth: synth, volume: 1, now: { clock })
+        d.handle(.connectionUp, now: 0)
+        d.handle(.textDelta(run: "r", session: "m", text: "One. "), now: 0.1)
+        co.pump()
+        synth.fetches[0].completion(.success([clip("One.", seconds: 4)]))
+        synth.playCallbacks[0].onStarted()
+        d.handle(.textDelta(run: "r", session: "m", text: "Two. Three. "), now: 0.2)
+        clock = 1.0
+        co.pump()
+        XCTAssertEqual(synth.fetches.count, 1, "3s of audio left — still accumulating")
+        // Past the floor: under 1.5s of audio remains, so send what we have.
+        clock = 3.0
+        co.pump()
+        XCTAssertEqual(synth.fetches.count, 2)
+        XCTAssertEqual(synth.fetches[1].batch.map(\.text), ["Two.", "Three."])
+    }
+
+    /// Accumulation must never leave the speaker silent with work queued.
+    func testNeverHoldsBackWhenNothingIsAudible() {
+        let d = makeDirector(); let synth = FakeSynth()
+        var clock: TimeInterval = 0
+        let co = SpeechCoordinator(director: d, synth: synth, volume: 1, now: { clock })
+        d.handle(.connectionUp, now: 0)
+        d.handle(.textDelta(run: "r", session: "m", text: "One. "), now: 0.1)
+        co.pump()
+        synth.fetches[0].completion(.success([clip("One.", seconds: 1)]))
+        synth.playCallbacks[0].onStarted()
+        synth.playCallbacks[0].onFinished()      // playback done, pipeline empty
+        d.handle(.textDelta(run: "r", session: "m", text: "Two. "), now: 0.2)
+        clock = 2.0
+        co.pump()
+        XCTAssertEqual(synth.fetches.count, 2, "must dispatch at once — nothing is playing")
+        XCTAssertEqual(synth.fetches[1].batch.count, 1)
     }
 
     func testBatchClipsArePairedToTheirRequestsInOrder() {
         let d = makeDirector()
         let synth = FakeSynth()
-        let co = SpeechCoordinator(director: d, synth: synth, volume: 1, now: { 5 })
+        var clock: TimeInterval = 0
+        let co = SpeechCoordinator(director: d, synth: synth, volume: 1, now: { clock })
         d.handle(.connectionUp, now: 0)
-        d.handle(.textDelta(run: "r", session: "m", text: "One. Two. Three. "), now: 0.1)
+        d.handle(.textDelta(run: "r", session: "m", text: "One. "), now: 0.1)
         co.pump()
-        synth.fetches[0].completion(.success([clip("One.")]))
+        // Fill the buffer first (as in testDispatchesFullBatchOnceBufferFills)
+        // so the second dispatch is a real multi-clip batch to pair in order.
+        synth.fetches[0].completion(.success([clip("One.", seconds: 10)]))
         XCTAssertEqual(synth.played.count, 1)
+        synth.playCallbacks[0].onStarted()
+        d.handle(.textDelta(run: "r", session: "m", text: "Two. Three. Four. Five. "), now: 0.2)
+        clock = 1.0
+        co.pump()
+        XCTAssertEqual(synth.fetches.count, 2)
         synth.playCallbacks[0].onFinished()
-        synth.fetches[1].completion(.success([clip("Two."), clip("Three.")]))
+        synth.fetches[1].completion(.success([clip("Two.", seconds: 1), clip("Three.", seconds: 1),
+                                              clip("Four.", seconds: 1), clip("Five.", seconds: 1)]))
         XCTAssertEqual(synth.played.count, 2)
         XCTAssertEqual(synth.played[1].words.first?.text, "Two.")
         synth.playCallbacks[1].onFinished()
@@ -76,8 +157,13 @@ final class SpeechCoordinatorBatchingTests: XCTestCase {
         d.handle(.connectionUp, now: 0)
         d.handle(.textDelta(run: "r", session: "m", text: "One. Two. Three. "), now: 0.1)
         co.pump()
-        synth.fetches[1].completion(.failure(NSError(domain: "t", code: 1)))
+        XCTAssertEqual(synth.fetches.count, 1, "solo first sentence; Two./Three. held back")
         synth.fetches[0].completion(.success([clip("One.")]))
+        // Freeing the slot with buffered audio still ~0 (the fake clip is
+        // near-instant) releases the held-back batch immediately.
+        XCTAssertEqual(synth.fetches.count, 2)
+        XCTAssertEqual(synth.played.count, 1)
+        synth.fetches[1].completion(.failure(NSError(domain: "t", code: 1)))
         XCTAssertEqual(synth.played.count, 1)
         synth.playCallbacks[0].onFinished()
         // Both batched sentences fell back to display-only pacing, so nothing
@@ -106,8 +192,13 @@ final class SpeechCoordinatorBatchingTests: XCTestCase {
         d.handle(.connectionUp, now: 0)
         d.handle(.textDelta(run: "r", session: "m", text: "One. Two. Three. "), now: 0.1)
         co.pump()
-        synth.fetches[1].completion(.success([clip("Two.")]))   // 1 clip for 2 requests
+        XCTAssertEqual(synth.fetches.count, 1)
         synth.fetches[0].completion(.success([clip("One.")]))
+        // Freeing the slot with buffered audio still ~0 releases the
+        // held-back batch immediately.
+        XCTAssertEqual(synth.fetches.count, 2)
+        XCTAssertEqual(synth.played.count, 1)
+        synth.fetches[1].completion(.success([clip("Two.")]))   // 1 clip for 2 requests
         XCTAssertEqual(synth.played.count, 1)
         synth.playCallbacks[0].onFinished()
         XCTAssertEqual(synth.played.count, 1)
@@ -156,6 +247,10 @@ final class SpeechCoordinatorBatchingTests: XCTestCase {
         co.pump()
         XCTAssertEqual(synth.fetches[1].batch.count, 4)   // "Two."–"Five." batched into one call
         synth.fetches[1].completion(.failure(NSError(domain: "t", code: 1)))
+        // Free the other in-flight slot too — otherwise "Six." is correctly
+        // held back while "One." is still inbound (that guard is the point
+        // of testHoldsBackWhileAFetchIsInFlight).
+        synth.fetches[0].completion(.success([clip("One.")]))
         // If this counted per-sentence, consecutiveFailures would already be
         // 4 and the circuit would be open. It must still be closed after one
         // failed call, so a new sentence still reaches the network.

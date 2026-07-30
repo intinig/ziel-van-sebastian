@@ -37,10 +37,15 @@ final class SpeechCoordinatorTests: XCTestCase {
         let synth = FakeSynth()
         let co = SpeechCoordinator(director: d, synth: synth, volume: 1, now: { 5 })
         d.handle(.connectionUp, now: 0)
-        d.handle(.textDelta(run: "r", session: "m", text: "One. Two. "), now: 0.1)
+        // Five sentences: solo "One." plus a batch of "Two."–"Five." dispatch
+        // in the same pump (the batch-full rule doesn't wait on "One."), so
+        // there are two outstanding fetches to resolve out of order.
+        d.handle(.textDelta(run: "r", session: "m", text: "One. Two. Three. Four. Five. "), now: 0.1)
         co.pump()
         XCTAssertEqual(synth.fetches.count, 2)
-        synth.fetches[1].completion(.success([audio([WordTiming(text: "Two.", start: 0, end: 0.4)])]))
+        synth.fetches[1].completion(.success((0..<4).map { _ in
+            audio([WordTiming(text: "Two.", start: 0, end: 0.4)])
+        }))
         XCTAssertTrue(synth.played.isEmpty)                  // head not ready yet
         synth.fetches[0].completion(.success([audio([WordTiming(text: "One.", start: 0, end: 0.4)])]))
         XCTAssertEqual(synth.played.count, 1)
@@ -56,10 +61,17 @@ final class SpeechCoordinatorTests: XCTestCase {
         let synth = FakeSynth()
         let co = SpeechCoordinator(director: d, synth: synth, volume: 1, now: { 5 })
         d.handle(.connectionUp, now: 0)
-        d.handle(.textDelta(run: "r", session: "m", text: "One. Two. "), now: 0.1)
+        // Five sentences so the solo "One." and the batch of "Two."–"Five."
+        // dispatch together, giving two outstanding fetches (as above).
+        d.handle(.textDelta(run: "r", session: "m", text: "One. Two. Three. Four. Five. "), now: 0.1)
         co.pump()
         synth.fetches[0].completion(.failure(NSError(domain: "t", code: 1)))
-        synth.fetches[1].completion(.success([audio([WordTiming(text: "Two.", start: 0, end: 0.4)])]))
+        synth.fetches[1].completion(.success([
+            audio([WordTiming(text: "Two.", start: 0, end: 0.4)]),
+            audio([WordTiming(text: "Three.", start: 0, end: 0.4)]),
+            audio([WordTiming(text: "Four.", start: 0, end: 0.4)]),
+            audio([WordTiming(text: "Five.", start: 0, end: 0.4)]),
+        ]))
         XCTAssertEqual(synth.played.count, 1)
         XCTAssertEqual(synth.played[0].words.first?.text, "Two.")
         // Director shows sentence one as paced fallback before the timeline:
@@ -88,16 +100,19 @@ final class SpeechCoordinatorTests: XCTestCase {
         let co = SpeechCoordinator(director: d, synth: synth, volume: 1, now: { 5 })
         d.handle(.connectionUp, now: 0)
         // Six sentences: solo "One." plus a batch of "Two."–"Five." fill both
-        // concurrency slots; "Six." stays queued behind the cap, so failing
-        // "One." frees a slot for a genuine third call.
+        // concurrency slots; "Six." stays queued behind the cap. Failing
+        // "One." alone doesn't free anything to dispatch — the batch is
+        // still in flight, so accumulation still holds "Six." back; only
+        // once the batch itself fails does the pipeline go idle enough to
+        // send "Six." on its own.
         d.handle(.textDelta(run: "r", session: "m",
                             text: "One. Two. Three. Four. Five. Six. "), now: 0.1)
         co.pump()
         XCTAssertEqual(synth.fetches.count, 2)               // concurrency cap holds the burst
         synth.fetches[0].completion(.failure(NSError(domain: "t", code: 1)))
-        XCTAssertEqual(synth.fetches.count, 3)               // a freed slot fetches the queued "Six."
+        XCTAssertEqual(synth.fetches.count, 2)               // batch still in flight — "Six." still held back
         synth.fetches[1].completion(.failure(NSError(domain: "t", code: 1)))
-        XCTAssertEqual(synth.fetches.count, 3)               // nothing left behind the cap to fetch
+        XCTAssertEqual(synth.fetches.count, 3)               // pipeline now idle: the freed slot fetches "Six."
         synth.fetches[2].completion(.failure(NSError(domain: "t", code: 1)))   // third consecutive failed call
         d.handle(.textDelta(run: "r", session: "m", text: "Seven. "), now: 0.2)
         co.pump()
@@ -146,7 +161,13 @@ final class SpeechCoordinatorTests: XCTestCase {
         // queued sentences, in arrival order, leaving "Ten." behind.
         XCTAssertEqual(synth.fetches[2].batch.map(\.text), ["Six.", "Seven.", "Eight.", "Nine."])
         synth.fetches[1].completion(.failure(NSError(domain: "t", code: 429)))
-        XCTAssertEqual(synth.fetches.count, 4)               // failure also frees its slot
+        // The failed batch frees its slot, but fetches[2] is still in
+        // flight, so accumulation still holds "Ten." back.
+        XCTAssertEqual(synth.fetches.count, 3)
+        synth.fetches[2].completion(.success((0..<4).map { _ in
+            audio([WordTiming(text: "w", start: 0, end: 0.4)])
+        }))
+        XCTAssertEqual(synth.fetches.count, 4)               // now idle — "Ten." fetches too
         XCTAssertEqual(synth.fetches[3].batch.map(\.text), ["Ten."])   // the one sentence left behind, in order
     }
 

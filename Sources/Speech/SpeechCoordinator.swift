@@ -15,6 +15,11 @@ public final class SpeechCoordinator {
     /// it, playback gaps mid-reply. Four is the starting bound on that.
     private static let maxBatchSentences = 4
 
+    /// Hold sentences back only while at least this much audio is in hand. Must
+    /// exceed the time to synthesize a full batch, or the pipeline dispatches too
+    /// late and playback gaps mid-reply. Conservative on purpose; tuned by ear.
+    private static let dispatchFloorSeconds: TimeInterval = 1.5
+
     /// If a clip runs past its own audio length by this margin without the synth
     /// reporting completion, assume the completion was lost — e.g. AVAudioEngine
     /// stopped mid-buffer on an audio route/config change, so `.dataPlayedBack`
@@ -104,13 +109,7 @@ public final class SpeechCoordinator {
             return
         }
         while inFlightFetches < Self.maxConcurrentFetches, !fetchQueue.isEmpty {
-            // The first audio of a reply goes alone: time-to-first-audio must
-            // not regress, and the whole round trip already feels slow. Once
-            // something is playing or fetched, coalesce — one request covering
-            // several sentences is one generation, which is real continuity
-            // rather than best-effort previous_request_ids stitching.
-            let solo = playing == nil && ready.isEmpty && inFlightFetches == 0
-            let take = solo ? 1 : min(Self.maxBatchSentences, fetchQueue.count)
+            guard let take = nextBatchSize() else { return }   // nil = accumulate
             let batch = Array(fetchQueue.prefix(take))
             fetchQueue.removeFirst(take)
             inFlightFetches += 1
@@ -120,6 +119,48 @@ public final class SpeechCoordinator {
                 self?.fetchCompleted(ids: ids, generation: gen, result: result)
             }
         }
+    }
+
+    /// How many queued sentences to send now, or nil to accumulate.
+    ///
+    /// One request covering several sentences is one generation, which is what
+    /// buys prosody continuity. But dispatching the instant a slot frees never
+    /// accumulates anything: real streamed deltas deliver one sentence at a
+    /// time, so the queue drains as fast as it fills (measured: 0 of 10 deltas
+    /// closed two sentences). So sentences are deliberately held back — but only
+    /// while there is audio in hand to cover the wait.
+    private func nextBatchSize() -> Int? {
+        // Nothing audible: dispatch one immediately. Protects time-to-first-audio
+        // at the start of a reply, and guarantees we can never sit on a queued
+        // sentence while the speaker is silent.
+        if playing == nil, ready.isEmpty, inFlightFetches == 0 { return 1 }
+        // Buffer full — nothing is gained by waiting longer.
+        if fetchQueue.count >= Self.maxBatchSentences { return Self.maxBatchSentences }
+        // Running dry with nothing on the way: send what we have before it gaps.
+        // The in-flight guard matters — at the start of a reply no audio is
+        // playing yet, so buffered time is 0 while a fetch is still inbound;
+        // without this guard that would dispatch immediately and never batch.
+        if inFlightFetches == 0, bufferedAudioSeconds() < Self.dispatchFloorSeconds {
+            return min(Self.maxBatchSentences, fetchQueue.count)
+        }
+        return nil
+    }
+
+    /// Audio still available to play: the unplayed tail of the current clip plus
+    /// every fetched-but-unplayed clip.
+    private func bufferedAudioSeconds() -> TimeInterval {
+        var total = ready.values.reduce(0.0) { $0 + Self.clipSeconds($1) }
+        if playing != nil, let startedAt = playingStartedAt {
+            // playingDeadline is the clip length plus the watchdog grace.
+            let clipLength = playingDeadline - Self.playbackWatchdogGrace
+            total += max(0, clipLength - (now() - startedAt))
+        }
+        return total
+    }
+
+    private static func clipSeconds(_ audio: SpokenAudio) -> TimeInterval {
+        guard audio.sampleRate > 0 else { return 0 }
+        return Double(audio.pcm.count / 2) / audio.sampleRate
     }
 
     private func fetchCompleted(ids: [Int], generation gen: Int,
