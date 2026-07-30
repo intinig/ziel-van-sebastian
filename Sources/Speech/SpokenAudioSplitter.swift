@@ -15,24 +15,36 @@ public enum SpokenAudioSplitter {
     /// it *and* paying the per-clip scheduling gap made pauses audibly too long.
     private static let clipTailSeconds: TimeInterval = 0.08
 
+    /// Kept before a sentence's first word so its onset is not clipped.
+    private static let clipLeadInSeconds: TimeInterval = 0.03
+
     public static func split(_ audio: SpokenAudio, tokenCounts: [Int]) -> [SpokenAudio] {
         // Defensive: only split when the token counts exactly account for the
         // word list (AlignmentMapper.reconcile guarantees this). Mis-pairing
         // audio with the wrong sentence would be worse than not splitting.
+        // sampleRate must be positive: it is a divisor below when rebasing.
         guard tokenCounts.count > 1,
               tokenCounts.allSatisfy({ $0 > 0 }),
-              tokenCounts.reduce(0, +) == audio.words.count else { return [audio] }
+              tokenCounts.reduce(0, +) == audio.words.count,
+              audio.sampleRate > 0 else { return [audio] }
 
         let frames = audio.pcm.count / 2
         var out: [SpokenAudio] = []
         out.reserveCapacity(tokenCounts.count)
         var wordIndex = 0
-        var startFrame = 0
+        var previousEndFrame = 0
 
         for (i, count) in tokenCounts.enumerated() {
             let words = Array(audio.words[wordIndex..<(wordIndex + count)])
             wordIndex += count
             let isLast = i == tokenCounts.count - 1
+
+            let firstWordStart = words.first?.start ?? 0
+            let leadFrame = Int((firstWordStart - Self.clipLeadInSeconds) * audio.sampleRate)
+            // Each piece starts at its own first word (minus a lead-in), never
+            // overlapping the previous piece's end.
+            let startFrame = i == 0 ? 0 : min(frames, max(previousEndFrame, max(0, leadFrame)))
+
             let endFrame: Int
             if isLast || wordIndex >= audio.words.count {
                 endFrame = frames
@@ -43,9 +55,11 @@ public enum SpokenAudioSplitter {
                 // Never cut into the next sentence's first word.
                 endFrame = min(frames, max(startFrame, min(tailCut, nextWordStart)))
             }
-            let base = words.first?.start ?? 0
+            // Rebase relative to this clip's actual first sample (not its
+            // first word) — the clip can now start before its first word.
+            let clipStartSeconds = Double(startFrame) / audio.sampleRate
             let rebased = words.map {
-                WordTiming(text: $0.text, start: $0.start - base, end: $0.end - base)
+                WordTiming(text: $0.text, start: $0.start - clipStartSeconds, end: $0.end - clipStartSeconds)
             }
             out.append(SpokenAudio(
                 requestID: i == 0 ? audio.requestID : nil,
@@ -56,7 +70,7 @@ public enum SpokenAudioSplitter {
                                         fromFrame: startFrame, toFrame: endFrame,
                                         sampleRate: audio.sampleRate),
                 envelopeRate: audio.envelopeRate))
-            startFrame = endFrame
+            previousEndFrame = endFrame
         }
         return out
     }
