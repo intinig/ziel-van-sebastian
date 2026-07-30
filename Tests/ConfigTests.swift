@@ -91,7 +91,7 @@ final class ConfigTests: XCTestCase {
         XCTAssertEqual(cfg.speed, 1.0)
         XCTAssertEqual(cfg.volume, 1.0)
         XCTAssertEqual(cfg.elevenlabs.apiKey, "")
-        XCTAssertEqual(cfg.elevenlabs.voiceId, "JBFqnCBsd6RMkjVDRZzb")
+        XCTAssertEqual(cfg.elevenlabs.voiceId, "")
         XCTAssertEqual(cfg.elevenlabs.modelId, "eleven_flash_v2_5")
         XCTAssertNil(cfg.elevenlabs.languageCode)
         XCTAssertEqual(cfg.fish.apiKey, "")
@@ -116,6 +116,31 @@ final class ConfigTests: XCTestCase {
         XCTAssertEqual(cfg.speech.elevenlabs.languageCode, "it")
         XCTAssertEqual(cfg.speech.speed, 1.1)
         XCTAssertEqual(cfg.speech.volume, 0.8)
+    }
+
+    /// The only coverage for the hand-written `encode(to:)` — nothing in the
+    /// app encodes config at runtime. Every field (including both nested
+    /// provider blocks) is set to a non-default value so a dropped property
+    /// would break equality.
+    func testSpeechConfigRoundTripsThroughJSON() throws {
+        var cfg = SpeechConfig()
+        cfg.enabled = true
+        cfg.provider = .fish
+        cfg.speed = 1.3
+        cfg.volume = 0.7
+        cfg.elevenlabs.apiKey = "el-key"
+        cfg.elevenlabs.voiceId = "v9"
+        cfg.elevenlabs.modelId = "eleven_multilingual_v2"
+        cfg.elevenlabs.languageCode = "it"
+        cfg.fish.apiKey = "fish-key"
+        cfg.fish.referenceId = "ref9"
+        cfg.fish.model = "s2.1-pro-free"
+        cfg.fish.latency = "low"
+        cfg.fish.temperature = 0.9
+
+        let data = try JSONEncoder().encode(cfg)
+        let decoded = try JSONDecoder().decode(SpeechConfig.self, from: data)
+        XCTAssertEqual(decoded, cfg)
     }
 
     func testWaveformDefaults() {

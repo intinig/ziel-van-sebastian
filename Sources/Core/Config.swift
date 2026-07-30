@@ -146,7 +146,7 @@ public enum SpeechProvider: String, Codable {
 
 public struct ElevenLabsSpeechConfig: Codable, Equatable {
     public var apiKey: String = ""
-    public var voiceId: String = "JBFqnCBsd6RMkjVDRZzb"
+    public var voiceId: String = ""
     public var modelId: String = "eleven_flash_v2_5"
     public var languageCode: String? = nil
 
