@@ -2082,3 +2082,129 @@ git commit -m "fix(speech): playback-gated accumulation so batching actually fir
 - [ ] **Step 7: Controller verifies batching engages, then re-runs the blind gate**
 
 Not the implementer's step. The controller rebuilds the diagnostic variant (batching + the per-dispatch `NSLog`) with the long demo script and confirms the log shows **at least one batch of 2 or more**. A blind A/B against a build that does not batch measures nothing — that mistake has already been made once here. Only then does the listening gate re-run.
+
+---
+
+## Task 4c: Trim inter-sentence silence when splitting a batch
+
+The blind listening gate (3 runs, BBA, ratings internally consistent) found batching
+audibly **worse** than pre-batching, for one reason: "no breaks in pitch or energy,
+but the pauses between sentences felt too long."
+
+Cause: a batch is one continuous reading, so the audio between two sentences holds
+the model's natural breath. `SpokenAudioSplitter` cuts at the *next* sentence's
+first word, so that breath is retained at the end of each clip — and then the next
+clip additionally waits on `.dataPlayedBack` plus a main-thread hop before it
+starts. Natural breath + scheduling gap = pauses longer than independently
+generated sentences, which end tight on their final word.
+
+**Files:**
+- Modify: `Sources/Speech/SpokenAudioSplitter.swift`
+- Modify: `Tests/SpokenAudioSplitterTests.swift`
+
+**Interfaces:**
+- Produces: no signature change. `split(_:tokenCounts:)` keeps its shape; only the cut point moves.
+
+- [ ] **Step 1: Write the failing tests**
+
+In `Tests/SpokenAudioSplitterTests.swift`, the existing
+`testPCMIsCutAtTheNextSentenceStartAndIsLossless` asserts the OLD cut point and
+must be replaced — audio is deliberately no longer lossless across pieces, because
+the inter-sentence silence is dropped on purpose. Replace it with:
+
+```swift
+    func testCutsJustAfterTheSentenceInsteadOfAtTheNextWord() {
+        // "One." ends at 0.4; "Two" starts at 0.5. The 100ms of breath between
+        // them is the model's, from a continuous reading — drop all but the tail.
+        let out = SpokenAudioSplitter.split(batch(), tokenCounts: [1, 2])
+        // 0.4 + 0.08 tail = 0.48s → frame 11520 → byte 23040.
+        XCTAssertEqual(out[0].pcm.count, 23_040)
+        // The dropped breath means the pieces no longer sum to the original.
+        XCTAssertLessThan(out[0].pcm.count + out[1].pcm.count, batch().pcm.count)
+    }
+
+    func testNeverCutsIntoTheNextSentencesFirstWord() {
+        // Gap shorter than the tail: cut at the next word's start, not past it.
+        let words = [WordTiming(text: "One.", start: 0.0, end: 0.40),
+                     WordTiming(text: "Two.", start: 0.42, end: 0.80)]
+        let audio = SpokenAudio(requestID: nil, words: words, pcm: Data(count: 48_000),
+                                sampleRate: 24_000,
+                                envelope: [Float](repeating: 0.5, count: 60), envelopeRate: 60)
+        let out = SpokenAudioSplitter.split(audio, tokenCounts: [1, 1])
+        // 0.42s → frame 10080 → byte 20160. Not 0.48s.
+        XCTAssertEqual(out[0].pcm.count, 20_160)
+        XCTAssertFalse(out[1].words.isEmpty)
+    }
+
+    func testLastPieceStillRunsToTheEndOfTheAudio() {
+        let a = batch()
+        let out = SpokenAudioSplitter.split(a, tokenCounts: [1, 2])
+        // Only interior cuts trim; the final piece keeps every remaining frame.
+        XCTAssertEqual(out[1].pcm.count, a.pcm.count - out[0].pcm.count)
+    }
+```
+
+Keep every other test in the file unchanged, including the rebasing, requestID and
+envelope tests.
+
+- [ ] **Step 2: Run to verify failure**
+
+Run: `xcodebuild -project ZielVanSebastian.xcodeproj -scheme ZielVanSebastian -configuration Debug -derivedDataPath build -destination 'platform=macOS' -only-testing:CoreTests/SpokenAudioSplitterTests test 2>&1 | tail -20`
+
+Expected: `testCutsJustAfterTheSentenceInsteadOfAtTheNextWord` fails with `24000` (the old cut at the next word's start) instead of `23040`.
+
+- [ ] **Step 3: Implement**
+
+In `Sources/Speech/SpokenAudioSplitter.swift`, add next to the type:
+
+```swift
+    /// Kept after a sentence's final word so the cut does not clip its decay.
+    /// Everything beyond this — the model's inter-sentence breath, which exists
+    /// only because a batch is one continuous reading — is discarded: retaining
+    /// it *and* paying the per-clip scheduling gap made pauses audibly too long.
+    private static let clipTailSeconds: TimeInterval = 0.08
+```
+
+and replace the interior-cut branch of the loop with:
+
+```swift
+            } else {
+                let lastWordEnd = words.last?.end ?? 0
+                let tailCut = Int((lastWordEnd + Self.clipTailSeconds) * audio.sampleRate)
+                let nextWordStart = Int(audio.words[wordIndex].start * audio.sampleRate)
+                // Never cut into the next sentence's first word.
+                endFrame = min(frames, max(startFrame, min(tailCut, nextWordStart)))
+            }
+```
+
+Note the next piece still begins at `startFrame = endFrame`, so no audio is
+duplicated — the discarded breath simply never plays.
+
+- [ ] **Step 4: Run the tests, then the full suite**
+
+Run the focused command, then `make test`. Expected: all pass. If another test in the file depended on losslessness, fix its arithmetic — do not weaken an assertion.
+
+- [ ] **Step 5: Prove the tests have teeth by mutation**
+
+| Mutation | Test that must fail |
+|---|---|
+| `clipTailSeconds` 0.08 → 0.0 | `testCutsJustAfterTheSentenceInsteadOfAtTheNextWord` |
+| drop the `min(tailCut, nextWordStart)` clamp, keep `tailCut` | `testNeverCutsIntoTheNextSentencesFirstWord` |
+| interior branch reverted to `nextWordStart` only | `testCutsJustAfterTheSentenceInsteadOfAtTheNextWord` |
+
+Revert every mutation and confirm `git diff Sources/` is clean of residue before committing.
+
+- [ ] **Step 6: Commit**
+
+```bash
+git add Sources/Speech/SpokenAudioSplitter.swift Tests/SpokenAudioSplitterTests.swift
+git commit -m "fix(speech): trim inter-sentence breath when splitting a batch"
+```
+
+- [ ] **Step 7: Controller re-runs the blind gate on a long Italian passage**
+
+Not the implementer's step. Seven English sentences proved too short to judge drift,
+and the human judges Italian prosody better. The controller builds both variants
+against a long public-domain Italian passage (~20 sentences), confirms via the
+diagnostic log that multi-sentence batches occur, and re-runs the blind randomized
+sequence.
