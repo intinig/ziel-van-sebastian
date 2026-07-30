@@ -131,18 +131,23 @@ final class SpeechCoordinatorTests: XCTestCase {
         d.handle(.textDelta(run: "r", session: "m", text: "One. Two. Three. Four. Five. "), now: 0.1)
         co.pump()
         XCTAssertEqual(synth.fetches.count, 2)               // burst capped: solo + one batch, not 5 parallel calls
-        // More text streams in while both slots are busy — it queues rather than dispatching.
-        d.handle(.textDelta(run: "r", session: "m", text: "Six. "), now: 0.2)
+        // Five more sentences stream in while both slots are busy — they
+        // queue rather than dispatch. Five (not one) is deliberate: with the
+        // batch cap at 4, this is what makes "the freed slot takes the first
+        // 4 in order" distinguishable from "takes the last 4" or any other
+        // order — with only one item queued there is nothing to get wrong.
+        d.handle(.textDelta(run: "r", session: "m",
+                            text: "Six. Seven. Eight. Nine. Ten. "), now: 0.2)
         co.pump()
         XCTAssertEqual(synth.fetches.count, 2)               // still capped — no free slot yet
         synth.fetches[0].completion(.success([audio([WordTiming(text: "One.", start: 0, end: 0.4)])]))
-        XCTAssertEqual(synth.fetches.count, 3)               // a slot freed → the queued "Six." fetches
-        d.handle(.textDelta(run: "r", session: "m", text: "Seven. "), now: 0.3)
-        co.pump()
-        XCTAssertEqual(synth.fetches.count, 3)               // still capped — both slots busy again
+        XCTAssertEqual(synth.fetches.count, 3)               // a slot freed → the queued batch fetches
+        // Strict FIFO order preserved: the freed slot takes the *first* 4
+        // queued sentences, in arrival order, leaving "Ten." behind.
+        XCTAssertEqual(synth.fetches[2].batch.map(\.text), ["Six.", "Seven.", "Eight.", "Nine."])
         synth.fetches[1].completion(.failure(NSError(domain: "t", code: 429)))
         XCTAssertEqual(synth.fetches.count, 4)               // failure also frees its slot
-        XCTAssertEqual(synth.fetches[3].batch[0].text, "Seven.")   // strict request order preserved
+        XCTAssertEqual(synth.fetches[3].batch.map(\.text), ["Ten."])   // the one sentence left behind, in order
     }
 
     func testCancelAllDropsQueuedFetches() {
@@ -150,12 +155,21 @@ final class SpeechCoordinatorTests: XCTestCase {
         let synth = FakeSynth()
         let co = SpeechCoordinator(director: d, synth: synth, volume: 1, now: { 5 })
         d.handle(.connectionUp, now: 0)
-        d.handle(.textDelta(run: "r", session: "m", text: "One. Two. Three. Four. "), now: 0.1)
+        // Six sentences: solo "One." plus a batch of "Two."–"Five." fill both
+        // concurrency slots; "Six." stays queued behind the cap — with only
+        // 4 sentences the batch drains fetchQueue completely, and cancelAll's
+        // fetchQueue.removeAll() would have nothing left to discard.
+        d.handle(.textDelta(run: "r", session: "m", text: "One. Two. Three. Four. Five. Six. "), now: 0.1)
         co.pump()
         XCTAssertEqual(synth.fetches.count, 2)
         co.cancelAll()
+        XCTAssertEqual(synth.fetches.count, 2)               // cancelAll itself starts nothing new
         synth.fetches[0].completion(.success([audio([WordTiming(text: "One.", start: 0, end: 0.4)])]))
-        XCTAssertEqual(synth.fetches.count, 2)               // queued fetches discarded, none started
+        XCTAssertEqual(synth.fetches.count, 2)               // stale generation: freed slot fetches nothing
+        // The queued "Six." must actually be gone, not just not-yet-dispatched:
+        // if fetchQueue.removeAll() were skipped, this pump would dispatch it.
+        co.pump()
+        XCTAssertEqual(synth.fetches.count, 2)               // queued "Six." was dropped, never dispatched
     }
 
     // A lost playback completion — e.g. AVAudioEngine stops on an audio

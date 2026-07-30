@@ -81,8 +81,21 @@ final class SpeechCoordinatorBatchingTests: XCTestCase {
         XCTAssertEqual(synth.played.count, 1)
         synth.playCallbacks[0].onFinished()
         // Both batched sentences fell back to display-only pacing, so nothing
-        // further is played.
+        // further is played...
         XCTAssertEqual(synth.played.count, 1)
+        // ...but neither "Two." nor "Three." is silently stranded in
+        // `awaitingPlay`. An implementation that failed only `ids.first` and
+        // left the rest sitting unresolved would pass the assertion above
+        // identically — a stranded id plays nothing either way, which is
+        // exactly the unbounded-backlog class that already OOM-killed this
+        // process — so both must actually surface via the director's pacer
+        // fallback (same pattern as SpeechCoordinatorTests' circuit test).
+        var words = Set<String>()
+        for t in stride(from: 1.0, through: 8.0, by: 0.1) {
+            if let w = d.tick(now: t).word { words.insert(w) }
+        }
+        XCTAssertTrue(words.contains("Two."))
+        XCTAssertTrue(words.contains("Three."))
     }
 
     /// A wrong clip count would mis-pair audio with sentences, so it is a failure.
@@ -98,6 +111,15 @@ final class SpeechCoordinatorBatchingTests: XCTestCase {
         XCTAssertEqual(synth.played.count, 1)
         synth.playCallbacks[0].onFinished()
         XCTAssertEqual(synth.played.count, 1)
+        // Same trap as the pure-failure case: a mismatched clip count must
+        // fail every id the batch covered, not strand the rest silently —
+        // both "Two." and "Three." must surface via the pacer fallback.
+        var words = Set<String>()
+        for t in stride(from: 1.0, through: 8.0, by: 0.1) {
+            if let w = d.tick(now: t).word { words.insert(w) }
+        }
+        XCTAssertTrue(words.contains("Two."))
+        XCTAssertTrue(words.contains("Three."))
     }
 
     /// Three consecutive failed *batches* open the circuit — a batch is one call.
@@ -115,6 +137,31 @@ final class SpeechCoordinatorBatchingTests: XCTestCase {
         d.handle(.textDelta(run: "r", session: "m", text: "Delta. "), now: 1.0)
         co.pump()
         XCTAssertEqual(synth.fetches.count, before)   // circuit open: no new fetches
+    }
+
+
+    /// A single failed batch covering 4 sentences must count once against the
+    /// breaker, not once per sentence — "a batch is one call" is the whole
+    /// point of failBatch's accounting. testThreeFailedBatchesOpenTheCircuit
+    /// only ever fails solo (1-sentence) batches, so it can't tell per-call
+    /// counting from per-sentence counting; this fails one 4-sentence batch
+    /// and checks the circuit is still closed afterward.
+    func testOneBatchFailureCountsOnceNotPerSentence() {
+        let d = makeDirector()
+        let synth = FakeSynth()
+        let co = SpeechCoordinator(director: d, synth: synth, volume: 1, now: { 5 })
+        d.handle(.connectionUp, now: 0)
+        d.handle(.textDelta(run: "r", session: "m",
+                            text: "One. Two. Three. Four. Five. "), now: 0.1)
+        co.pump()
+        XCTAssertEqual(synth.fetches[1].batch.count, 4)   // "Two."–"Five." batched into one call
+        synth.fetches[1].completion(.failure(NSError(domain: "t", code: 1)))
+        // If this counted per-sentence, consecutiveFailures would already be
+        // 4 and the circuit would be open. It must still be closed after one
+        // failed call, so a new sentence still reaches the network.
+        d.handle(.textDelta(run: "r", session: "m", text: "Six. "), now: 0.2)
+        co.pump()
+        XCTAssertEqual(synth.fetches.count, 3, "circuit still closed — the next sentence still fetches")
     }
 
     func testRequestIDFromBatchStitchesForwardOnce() {
