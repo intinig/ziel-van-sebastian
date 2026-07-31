@@ -43,18 +43,40 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let epoch = CACurrentMediaTime()
         let clock: () -> TimeInterval = { CACurrentMediaTime() - epoch }
 
-        let voiceId = config.speech.elevenlabs.voiceId
-        let urlSafeVoiceId = !voiceId.isEmpty
-            && voiceId.unicodeScalars.allSatisfy { CharacterSet.urlPathAllowed.contains($0) }
-            && !voiceId.contains("/")
-        if !config.speech.elevenlabs.apiKey.isEmpty && urlSafeVoiceId {
-            let tts = TTSService(fetcher: ElevenLabsFetcher(config: config.speech))
+        let sp = config.speech
+        let fetcher: TTSFetching?
+        switch sp.provider {
+        case .elevenlabs:
+            // The voice id goes in the URL path, so it must be path-safe —
+            // fish's referenceId travels in the JSON body and does not.
+            let vid = sp.elevenlabs.voiceId
+            let urlSafeVoiceId = !vid.isEmpty
+                && vid.unicodeScalars.allSatisfy { CharacterSet.urlPathAllowed.contains($0) }
+                && !vid.contains("/")
+            if !sp.elevenlabs.apiKey.isEmpty && urlSafeVoiceId {
+                fetcher = ElevenLabsFetcher(config: sp)
+            } else {
+                fetcher = nil
+                if sp.enabled {
+                    NSLog("speech.provider=elevenlabs but speech.elevenlabs.apiKey/voiceId is missing or the voiceId is malformed — speech disabled (restart after fixing config)")
+                }
+            }
+        case .fish:
+            if !sp.fish.apiKey.isEmpty && !sp.fish.referenceId.isEmpty {
+                fetcher = FishAudioFetcher(config: sp)
+            } else {
+                fetcher = nil
+                if sp.enabled {
+                    NSLog("speech.provider=fish but speech.fish.apiKey/referenceId is missing — speech disabled (restart after fixing config)")
+                }
+            }
+        }
+        if let fetcher {
+            let tts = TTSService(fetcher: fetcher)
             tts.outputDeviceName = config.voice.outputDevice
             self.tts = tts
             speech = SpeechCoordinator(director: director, synth: tts,
                                        volume: config.speech.volume, now: clock)
-        } else if config.speech.enabled {
-            NSLog("speech.enabled is true but apiKey/voiceId missing or voiceId malformed — speech disabled (restart after fixing config)")
         }
 
         if options.demo {

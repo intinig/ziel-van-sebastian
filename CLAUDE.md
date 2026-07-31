@@ -27,7 +27,7 @@ make run                  # windowed demo loop, no gateway needed
 - `Sources/Gateway/` — `GatewayClient` (WS, reconnect) + `OpenClawTranslator` (the ONLY place that knows OpenClaw frames)
 - `Sources/MockGatewayKit/` + `MockGateway/` — in-repo mock gateway server (library + CLI) for tests/demos
 - `Sources/Rendering/` — Metal: scene pass → CRT post-process pipeline
-- `Sources/Speech/` — `SpeechCoordinator` (ordered sentence pipeline) + `ElevenLabsTTS` (with-timestamps fetch, AVAudioEngine playback); seam: `SpeechSynthesizing`
+- `Sources/Speech/` — `SpeechCoordinator` (ordered sentence pipeline, batches sentences into one generation) + `TTSService` = `TTSFetching` (`FishAudioFetcher` default, `ElevenLabsFetcher`) + shared `AudioPlayback`; seams: `SpeechSynthesizing`, `TTSFetching`
 - `App/` — AppKit shell, DisplayManager (Wokyis panel targeting)
 
 ## Invariants

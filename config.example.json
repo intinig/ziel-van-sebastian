@@ -28,7 +28,7 @@
   },
   "speech": {
     "enabled": false,
-    "provider": "elevenlabs",
+    "provider": "fish",
     "speed": 1.0,
     "volume": 1.0,
     "elevenlabs": {

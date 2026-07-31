@@ -185,7 +185,7 @@ public struct FishSpeechConfig: Codable, Equatable {
 
 public struct SpeechConfig: Codable, Equatable {
     public var enabled: Bool = false
-    public var provider: SpeechProvider = .elevenlabs
+    public var provider: SpeechProvider = .fish
     public var speed: Double = 1.0
     public var volume: Double = 1.0
     public var elevenlabs = ElevenLabsSpeechConfig()

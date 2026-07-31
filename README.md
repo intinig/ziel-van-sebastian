@@ -63,32 +63,69 @@ Config is watched: shader knobs and pacing reload live while the app runs
 
 ### Speech (optional TTS)
 
-With an [ElevenLabs](https://elevenlabs.io) API key the appliance reads
-replies through the speaker while the display stays in sync — each word
-appears exactly when it is heard (the API's character timestamps drive the
-RSVP pacing). Add to `config.json`:
+With a TTS provider configured, the appliance reads replies through the
+speaker while the display stays in sync — each word appears exactly when it
+is heard (the provider's timestamps drive the RSVP pacing). Select the
+provider with `speech.provider`; add the shared keys plus that provider's
+block to `config.json`:
 
 ```json
 "speech": {
   "enabled": true,
-  "apiKey": "...",
-  "voiceId": "JBFqnCBsd6RMkjVDRZzb",
-  "volume": 1.0
+  "provider": "fish",
+  "volume": 1.0,
+  "fish": {
+    "apiKey": "...",
+    "referenceId": "..."
+  }
 }
 ```
 
 | Key | Default | Notes |
 |---|---|---|
 | `enabled` | `false` | hot-reloads — flip to mute without restarting |
-| `apiKey` / `voiceId` | — | required; read at launch (restart to change). Browse the [voice library](https://elevenlabs.io/app/voice-library); prefer voices tagged multilingual |
-| `modelId` | `eleven_flash_v2_5` | 32 languages, auto-detected per sentence |
-| `languageCode` | unset | optional ISO 639-1 pin when replies are mostly one language |
+| `provider` | `fish` | `fish` or `elevenlabs`; read at launch (restart to change) |
 | `speed` | `1.0` | voice speed multiplier |
 | `volume` | `1.0` | hot-reloads |
 
-Speech never blocks the face: any failure (missing key, network, rate limit)
-falls back to the normal reading-pace display for that sentence, and three
-consecutive failures mute speech until the next reconnect.
+**[fish.audio](https://fish.audio) (default)** — roughly 3-7x cheaper than
+ElevenLabs, but each request is independent (no cross-request prosody
+conditioning), so continuity across sentences relies on `SpeechCoordinator`
+batching them into one generation rather than on any provider-side memory.
+Get an API key from your fish.audio account, then pick a `reference_id` from
+the [voice library](https://fish.audio/discovery) — or list your own cloned
+voices with `GET https://api.fish.audio/model?self=true` — and paste both
+into `speech.fish`:
+
+| Key | Default | Notes |
+|---|---|---|
+| `apiKey` / `referenceId` | — | required; read at launch (restart to change) |
+| `model` | `s2.1-pro` | `s1` \| `s2-pro` \| `s2.1-pro` \| `s2.1-pro-free` — the free tier may be used to improve fish's models |
+| `latency` | `balanced` | `low` \| `normal` \| `balanced` |
+| `temperature` | `0.6` | below fish's 0.7 default, to reduce take-to-take variance between batches |
+
+**[ElevenLabs](https://elevenlabs.io)** — browse the
+[voice library](https://elevenlabs.io/app/voice-library) (prefer voices
+tagged multilingual) for a `voiceId`, get an API key from your ElevenLabs
+account, set `"provider": "elevenlabs"`, and fill in `speech.elevenlabs`:
+
+| Key | Default | Notes |
+|---|---|---|
+| `apiKey` / `voiceId` | — | required; read at launch (restart to change) |
+| `modelId` | `eleven_flash_v2_5` | 32 languages, auto-detected per sentence |
+| `languageCode` | unset | optional ISO 639-1 pin when replies are mostly one language |
+
+> **Upgrading:** `speech` moved from flat keys to per-provider blocks and now
+> defaults to `provider: "fish"`. An existing `config.json` with
+> `speech.apiKey`/`speech.voiceId` will log that those keys are ignored and
+> fall back to display-only pacing until you either add a `speech.fish` block
+> or set `"provider": "elevenlabs"` and move the old keys under
+> `speech.elevenlabs`.
+
+Speech never blocks the face: any failure (missing key, network, rate limit,
+HTTP error, bad audio) falls back to the normal reading-pace display for that
+sentence, and three consecutive failures mute speech until the next
+reconnect.
 
 ### Voice input (Phase 2a)
 

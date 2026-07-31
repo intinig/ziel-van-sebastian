@@ -87,7 +87,7 @@ final class ConfigTests: XCTestCase {
     func testSpeechConfigDefaults() throws {
         let cfg = SpeechConfig()
         XCTAssertFalse(cfg.enabled)
-        XCTAssertEqual(cfg.provider, .elevenlabs)   // Task 8 flips this to .fish
+        XCTAssertEqual(cfg.provider, .fish)
         XCTAssertEqual(cfg.speed, 1.0)
         XCTAssertEqual(cfg.volume, 1.0)
         XCTAssertEqual(cfg.elevenlabs.apiKey, "")
