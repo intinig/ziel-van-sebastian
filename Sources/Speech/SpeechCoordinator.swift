@@ -1,9 +1,25 @@
 import Foundation
+import os
 
 /// Main-thread pipeline between the Director's sentence outbox and the
 /// synthesizer: fetches pipeline in parallel, playback stays strictly ordered.
 public final class SpeechCoordinator {
     public var volume: Double
+
+    /// Batch composition is invisible from outside: a reply that restarts its
+    /// pacing every sentence and one that batches correctly differ only in how
+    /// they sound, so the dispatch log below is the only way to measure it.
+    ///
+    /// Dispatch logs at `.debug`, not `.info`, because xctest surfaces os_log
+    /// output: at `.info` all 43 dispatches in the suite print during
+    /// `make test` and the output stops being pristine.
+    ///
+    /// `.debug` is not persisted by default, so `log show` after the fact may
+    /// return nothing. Capture it live instead, started BEFORE the app:
+    ///   /usr/bin/log stream --level debug \
+    ///     --predicate 'subsystem == "com.gintini.ZielVanSebastian"'
+    /// (`/usr/bin/log` in full — a shell function named `log` shadows it.)
+    private let log = Logger(subsystem: "com.gintini.ZielVanSebastian", category: "speech")
 
     /// ElevenLabs caps concurrent requests per tier (free tier = 2). Fetching
     /// far ahead buys nothing anyway — playback is serial — so stay at the floor.
@@ -116,6 +132,15 @@ public final class SpeechCoordinator {
             let batch = Array(fetchQueue.prefix(take))
             fetchQueue.removeFirst(take)
             inFlightFetches += 1
+            // privacy: .public throughout — the default redacts every dynamic
+            // value to <private>, which would make this log useless for
+            // measuring. None of it is sensitive; sentence text is not logged.
+            log.debug("""
+                dispatch \(take, privacy: .public) sentence(s), \
+                \(self.fetchQueue.count, privacy: .public) still queued, \
+                buffered \(self.bufferedAudioSeconds(), format: .fixed(precision: 2), privacy: .public)s, \
+                inFlight \(self.inFlightFetches, privacy: .public)
+                """)
             let gen = generation
             let ids = batch.map(\.id)
             synth.fetch(batch, previousRequestIDs: previousRequestIDs) { [weak self] result in

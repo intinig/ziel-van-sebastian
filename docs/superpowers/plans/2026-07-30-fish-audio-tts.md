@@ -1785,6 +1785,25 @@ afplay -d /tmp/fish.pcm 2>/dev/null || \
 
 Expected: intelligible speech at normal pitch and speed. Chipmunk pitch means the sample rate differs; static means the bit depth or endianness differs. If either happens, fix `FishAudioFetcher.sampleRate` or the request's `format`, and re-run `make test`.
 
+**Measured 2026-08-02 — 16-bit LE mono @ 24000 Hz CONFIRMED, no code change needed.**
+Cross-checked two independent ways rather than by ear alone:
+- Duration: 305,248 PCM bytes decoded as 16-bit mono @ 24 kHz = 6.3593 s, against
+  fish's own `alignment.audio_duration` of 6.3623 s — 0.05% apart, i.e. final-frame
+  rounding. A wrong bit depth or channel count would be off by an integer factor.
+- Signal shape: peak 30163/32767, RMS 7334, zero-crossing rate 2136/s — normal speech.
+  Byte-swapped or wrong-width samples read as near-full-scale noise with a ZCR an order
+  of magnitude higher.
+
+Two response-shape facts the docs never state, both of which the Task 6/7 implementation
+already happens to handle correctly:
+- `segments` is nested under `alignment`, not top-level, and the final event carries the
+  complete alignment with an EMPTY `audio_base64` — so alignment must be read on an event
+  branch independent of the audio branch, which `parseResponse` does.
+- The alignment snapshot is **cumulative**: successive events resend all prior segments
+  with identical start times (2 → 4 → 8 → 18 → 19 segments observed). This is live
+  confirmation that replace-not-append is the correct semantic — the exact invariant the
+  Task 7 review found unguarded and its fix round pinned with time assertions.
+
 - [ ] **Step 2: Pick a voice**
 
 Audition voices at `https://fish.audio` (the web library has playable samples; `GET /model` returns metadata only). Put the chosen 32-hex id in `config.json` under `speech.fish.referenceId`.
@@ -1798,14 +1817,48 @@ curl -sS 'https://api.fish.audio/model?self=true&page_size=20' \
 
 Note the id field is `_id`, not `id`.
 
+**Chosen 2026-08-02:** no library audition was needed — the account already had two
+trained private clones, one `languages: ["it"]` and one `languages: ["en"]`. Picked the
+Italian one, which matches the ElevenLabs baseline's `languageCode: "it"`, so the Step 5
+drift comparison is like-for-like.
+
+Reference ids and voice names are deliberately not recorded here: this repo is public and
+the clones are private. Both live in the gitignored `config.json`
+(`speech.fish.referenceId`); list them any time with
+`GET /model?self=true` as above.
+
 - [ ] **Step 3: Measure the segment/token mismatch rate**
 
-Run the app with fish enabled and grep the log for the mismatch line from Task 1:
+Run the app with fish enabled and grep the log for the mismatch line from Task 1.
+
+**`--config` is load-bearing here.** `ZielConfig.defaultURL` is
+`~/Library/Application Support/Ziel van Sebastian/config.json`, which does not
+exist on the dev box — the real credentials live in the repo's git-ignored
+`config.json`. Without `--config`, the app boots on full defaults with an empty
+`apiKey`, speech never starts, and the grep returns a reassuring `0` that means
+nothing was measured.
 
 ```bash
-./build/Build/Products/Debug/Ziel\ van\ Sebastian.app/Contents/MacOS/Ziel\ van\ Sebastian --window --demo 2>&1 \
+./build/Build/Products/Debug/Ziel\ van\ Sebastian.app/Contents/MacOS/Ziel\ van\ Sebastian \
+  --config config.json --window --demo 2>&1 \
   | grep -c 'alignment mismatch'
 ```
+
+Sanity-check the run actually spoke before trusting the count — if the log has no
+fish fetches in it, the count is measuring silence.
+
+**Measured 2026-08-02 at the API level (in-app run still pending): 0 mismatches.**
+A 6-sentence Italian batch (59 display tokens) returned exactly 59 timings, and the
+texts agree token-for-token modulo fish stripping punctuation (`legno` for `legno.`),
+which is what `AlignmentMapper.reconcile`'s equal-count path expects. No proportional
+fallback fired.
+
+That batch also exercised the multi-chunk path, which the 2-sentence probe did not:
+`chunk_seq` reached 1 with `chunk_audio_offset_sec` 16.161 s, and chunk 1's local span
+`0.48..4.08` maps to absolute `16.64..20.24` with zero non-monotonic starts across the
+boundary. So the offset arithmetic is exercised by ordinary batches, not just a
+hypothetical — worth knowing, because a bug there would have been invisible on any
+single-sentence test.
 
 Expected: rare or zero. Frequent mismatches mean the proportional fallback is doing real work and word highlighting will drift within sentences — that is the signal to add the normalized greedy matching the spec defers (normalize both sides to lowercase alphanumerics, then match in order). Record the observed rate here.
 
@@ -1826,9 +1879,33 @@ done
 
 Record both numbers. Change `speech.fish.latency`'s default only if `low` is meaningfully faster and still sounds good.
 
+**Measured 2026-08-02 (3 runs each, same text and voice, interleaved) — keep `balanced`.**
+
+| mode | TTFB median | TTFB min–max |
+|---|---|---|
+| `balanced` | 0.420 s | 0.389–0.421 |
+| `low` | 0.505 s | 0.324–0.897 |
+
+`low` is not meaningfully faster — its median is *worse* and its spread is 3× wider, so
+its occasional fast run is noise, not a latency win. One sample per mode would have shown
+`low` ahead (0.344 vs 0.393) and been wrong; the plan's original single-shot `curl` loop
+is not enough to decide this. Total wall time is not comparable across modes: temperature
+0.6 makes each generation a different length (188k–272k bytes for identical text).
+
 - [ ] **Step 5: End-to-end listening test**
 
-Run: `make run`
+Run:
+
+```bash
+make build && ./build/Build/Products/Debug/Ziel\ van\ Sebastian.app/Contents/MacOS/Ziel\ van\ Sebastian \
+  --config config.json --window
+```
+
+**Not `make run`** — that target passes neither `--config` (see Step 3: speech
+would be silently disabled) nor a gateway, and its `--demo` loop replays canned
+text. Drive real replies through the gateway on vm-claw instead; canned demo text
+does not exercise the sentence-length and punctuation distribution that batch
+boundaries actually have to survive.
 
 Confirm, in order:
 1. speech works at all on the fish path
